@@ -30,10 +30,11 @@ class Spec(unittest.TestCase):
     def test_clock_high_time_matches_the_pio_delays(self):
         edges = uk.packet_edges()
         highs = [b[0] - a[0] for a, b in zip(edges, edges[1:]) if a[3] and a[1] == 1]
-        self.assertEqual(highs, [uk.CYCLES_HIGH] * 15 + [uk.CYCLES_HIGH_LAST])
+        self.assertEqual(highs, [uk.CYCLES_HIGH + uk.CYCLES_JMP] * 15 + [uk.CYCLES_HIGH_LAST])
         self.assertIn("out pins, 1         side 0  [7]", PIO)
         self.assertIn("nop                 side 1  [10]", PIO)
         self.assertIn("nop                 side 1  [9]", PIO)
+        self.assertIn("jmp x-- bitloop     side 1", PIO)
         self.assertIn("set x, 14", PIO)
         self.assertNotIn("usb_key_pp_gap", PIO, "XIAO GP0/GP1 are adjacent; the gapped program is the Debug Probe's")
 

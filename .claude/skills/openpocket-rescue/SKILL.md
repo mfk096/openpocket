@@ -30,17 +30,20 @@ and the first real run: `docs/RESCUE.md`. Windows: `docs/RESCUE-WINDOWS.md` and 
    the bootloader tail `[0x4000, 0x5CA0)`. Never write the head `[0, 0x4000)` or anything above the image. The tool refuses;
    do not work around it.
 4. Never chip erase (`FB02`) and never burn a key (`FC12`). The tool cannot send them; do not add them.
-5. Stop on any `REFUSED` (wrong device, chip key not `0x980F`, flash not 1 MiB, head differs from the package). Nothing was written;
-   report the message.
+5. Stop on any `REFUSED` (wrong device, chip key not `0x980F`, flash not 1 MiB, head differs from the package, a V22+ image CRC).
+   A refusal before the first erase wrote nothing. If the message says a sector reads back differently, that sector was erased;
+   rerun the same `--write`, it resumes. Report the message.
 6. Keep the first backup. Never commit or publish a backup or a package: they hold the official firmware.
 7. After a restore, do not reinstall the Bluetooth test image until the cause of the loop is known.
 
 ## Windows
 
-`RESCUE.bat` (administrator Command Prompt) is the same tool through SCSI pass-through. No libusb, no Zadig, no `sudo`.
-`--package` accepts an official BlackBox V22/V23 `.fwsc` and the write puts the bootloader tail back. The read-only run
-still comes first. A pedal Windows does not enumerate at all is not this command yet: `docs/RESCUE-WINDOWS.md` (USB_KEY on
-a XIAO RP2040, then this command once `4C4A:8057` appears). The agent still does not run `--write`.
+`RESCUE.bat` (administrator Command Prompt, 64-bit Python) is the same tool through SCSI pass-through. No libusb, no Zadig,
+no `sudo`. `--package` accepts an official BlackBox V22/V23 `.fwsc` and the write puts the bootloader tail back. On a pedal
+that returns to UBOOT by itself, the read-only run still comes first. On a black-screen pedal that only entered UBOOT
+through the USB_KEY handoff, that read-only run restarts the chip and it does not come back: check the package with
+`pocketx_fw.py info`, then one `--write` (it backs up and checks the head before the first erase). A pedal Windows does
+not enumerate at all is not this command yet: `docs/RESCUE-WINDOWS.md`. The agent still does not run `--write`.
 
 ## How
 

@@ -240,7 +240,9 @@ class Uboot:
                 self.flash_write(addr + off, data[off:off + IO])
             if self.read_range(addr, SECTOR, IO) == data:
                 return
-        raise GuardError(f"sector {addr:#x} reads back differently after 3 attempts")
+        raise GuardError(f"sector {addr:#x} reads back differently after 3 attempts; that sector was erased. "
+                         "Rerun the same --write command: it writes the sectors that still differ. "
+                         "This refusal is not a clean stop")
 
 
 def attach(dev, loader, log):
@@ -313,6 +315,9 @@ def rescue_pass(dev, loader, image, write, save_backup, log):
     log(f"{len(todo)} of {(window.hi - window.lo) // SECTOR} sectors in [{window.lo:#x}, {window.hi:#x}) differ")
     if window.hi < 0xA3000:
         log(f"[{window.hi:#x}, 0xA3000) is outside this image and is not written")
+    if not write:
+        log("read-only: no sector was erased. The pedal restarts when this command ends; a black-screen "
+            "unit does not come back to UBOOT on its own (docs/RESCUE-WINDOWS.md)")
     if write:
         for n, addr in enumerate(todo, 1):
             dev.write_sector(addr, image[addr:addr + SECTOR])
@@ -358,8 +363,8 @@ def rescue(open_device, loader, image, write, backup_dir, attempts, log, clock=t
 def load_image(package=None, image=None):
     """flash.bin of the official package (every CRC verified first, V22 and V23 included) or a raw flash image.
 
-    A raw image whose own head is the V22+ layout must also pass the app-area CRCs. That is the bootloader tail
-    [0x4000, 0x5CA0): a bad image there would be written over the only copy of that tail."""
+    A raw image whose own head is the V22+ layout must pass the app-area CRCs and the bootloader's own CRC.
+    The tail [0x4000, 0x5CA0) is inside uboot.boot; a bad byte there would be written over the only copy of it."""
     if image:
         try:
             data = Path(image).read_bytes()
@@ -380,19 +385,56 @@ def load_image(package=None, image=None):
     return data
 
 
+def tail_unchecked(data, base):
+    """Byte offset in [WRITE_FROM, base) that is not 0xFF and not inside a boot file whose data CRC passed.
+
+    uboot.boot and isd_config.ini are the files a V22+ restore writes past the head. A hole between them
+    would be programmed with whatever the file happens to hold. Returns (head_file_checks, offset or None)."""
+    checks = pocketx_fw.head_file_checks(data)
+    names = {"uboot.boot": "uboot.boot data crc", "isd_config.ini": "isd_config.ini data crc"}
+    extents = []
+    for e in pocketx_fw.head_directory(data):
+        key = names.get(e["name"])
+        if key and checks.get(key) and 0 <= e["addr"] and e["len"] < 0x100000:
+            extents.append((e["addr"], e["addr"] + e["len"]))
+    i, limit = WRITE_FROM, min(base, len(data))
+    while i < limit:
+        nxt = next((b for a, b in extents if a <= i < b), None)
+        if nxt is not None:
+            i = nxt
+            continue
+        if data[i] != 0xFF:
+            return checks, i
+        i += 1
+    return checks, None
+
+
 def check_image(data):
-    """Size window, and for a V22+ head the app-area CRCs. Returns describe_flash()."""
+    """Size window, and for a V22+ head the app-area CRCs and the bootloader tail. Returns describe_flash()."""
     info = pocketx_fw.describe_flash(data)
     if info["broken"]:
         raise GuardError("the image head names an app area that does not decrypt; refusing")
     if info["v22"]:
         if not info["uboot_end"] or info["uboot_end"] > len(data):
             raise GuardError("this V22+ image does not cover its own bootloader; refusing")
+        if info["uboot_end"] <= WRITE_FROM:
+            raise GuardError(f"this V22+ image's uboot.boot ends at {info['uboot_end']:#x}, at or before "
+                             f"{WRITE_FROM:#x}; the tail would be written without its CRC; refusing")
         base = info["base"]
         dec = pocketx_fw.flash_decrypt(data, base)
         bad = [k for k, v in pocketx_fw.flash_checks(dec, pocketx_fw.flash_parse(dec, base), base).items() if not v]
+        checks, gap = tail_unchecked(data, base)
+        bad += [k for k, v in checks.items() if not v]
+        if "uboot.boot data crc" not in checks:
+            bad.append("uboot.boot data crc missing")
+        for e in pocketx_fw.head_directory(data):
+            if (e["name"] == "isd_config.ini" and WRITE_FROM <= e["addr"] < base
+                    and "isd_config.ini data crc" not in checks):
+                bad.append("isd_config.ini data crc missing")
+        if gap is not None:
+            bad.append(f"byte {gap:#x} is not 0xFF and is not inside a checked boot file")
         if bad:
-            raise GuardError("this V22+ image failed its own app-area checks (" + ", ".join(bad)
+            raise GuardError("this V22+ image failed its own checks (" + ", ".join(bad)
                              + "); refusing so the bootloader tail is not overwritten")
         if base <= WRITE_FROM:
             raise GuardError(f"V22+ app area at {base:#x} is not past {WRITE_FROM:#x}; refusing")
@@ -596,8 +638,10 @@ class LibusbMsc:
 # ---------------------------------------------------------------- Windows: its own mass-storage driver, SCSI pass-through
 # Windows keeps its mass-storage driver on the pedal as macOS does, but lets an administrator send any SCSI command
 # through it (IOCTL_SCSI_PASS_THROUGH_DIRECT): no libusb, no Zadig, no driver change. kagaimiq/jl-uboot-tool
-# (scsiio/win32port.py) reaches these chips the same way. The scan asks the bus type first and sends INQUIRY only to
-# USB disks (or to a disk whose bus type cannot be read), so an internal disk is opened and closed without a command.
+# (scsiio/win32port.py) reaches these chips the same way. The IOCTL is defined with
+# FILE_READ_ACCESS | FILE_WRITE_ACCESS, so a GENERIC_READ handle returns error 5 and the command is not sent.
+# The scan therefore asks the bus type on a read-only handle (that IOCTL allows it) and sends INQUIRY only to a
+# disk whose bus type is USB, reopened read-write for that one command. Anything else is closed with no SCSI command.
 IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x4D014
 IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
 SCSI_DATA_OUT, SCSI_DATA_IN, SCSI_DATA_NONE = 0, 1, 2
@@ -640,6 +684,16 @@ def is_admin():
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except (AttributeError, OSError):
         return False
+
+
+def require_windows_64bit(pointer_bytes=None):
+    """SCSI_PASS_THROUGH_DIRECT carries a pointer, so a 32-bit process and the 64-bit driver disagree on
+    its size. Refuse before a handle is opened: a mismatched struct must not be handed to the driver."""
+    n = ctypes.sizeof(ctypes.c_void_p) if pointer_bytes is None else pointer_bytes
+    if n != 8:
+        raise RescueError("64-bit Python is required. A 32-bit Python on 64-bit Windows mis-sizes "
+                          "SCSI_PASS_THROUGH_DIRECT, so this tool will not send any command. Install the "
+                          "64-bit Python from python.org. Nothing was sent to a disk.")
 
 
 class Kernel32:
@@ -728,14 +782,18 @@ class WinScsi:
 
 
 class WinDisks:
-    """Finds the pedal: the USB disk that answers INQUIRY as WL82 UBOOT1.00. A disk Windows reports as not USB is
-    closed without INQUIRY. The probe handle is read-only; only the pedal is reopened for write."""
+    """Finds the pedal: the USB disk that answers INQUIRY as WL82 UBOOT1.00.
+
+    A disk whose bus type is not USB is opened read-only, asked nothing, and closed. A USB disk is reopened
+    read-write for INQUIRY only (the pass-through IOCTL requires it) and closed again. The pedal is then
+    opened read-write for the session: Windows will not carry even a read on a read-only handle."""
     POLL = 0.25
     PATHS = ([rf"\\.\PhysicalDrive{i}" for i in range(32)] + [rf"\\.\{c}:" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
              + [rf"\\.\HarddiskVolume{i}" for i in range(1, 64)])
 
     def __init__(self, kernel=None):
         if kernel is None:
+            require_windows_64bit()
             if not is_admin():
                 raise RescueError(ADMIN_HINT)
             kernel = Kernel32()
@@ -744,8 +802,7 @@ class WinDisks:
     def _scan(self):
         """(path, vendor, product, revision) for every disk we could ask, and the path of the pedal or None.
 
-        The probe handle is read-only and is closed before this returns. vendor is None for a disk whose bus type
-        is not USB: it was not sent INQUIRY."""
+        vendor is None when the disk was not sent INQUIRY. Every handle this opens is closed before it returns."""
         found = []
         pedal = None
         for path in self.PATHS:
@@ -753,18 +810,27 @@ class WinDisks:
                 handle = self.kernel.open(path, write=False)
             except OSError:
                 continue
+            try:
+                usb = self.kernel.bus_type(handle) == "usb"
+            finally:
+                self.kernel.close(handle)
+            if not usb:
+                found.append((path, None, None, None))
+                continue
+            try:
+                handle = self.kernel.open(path, write=True)
+            except OSError:
+                found.append((path, "?", "?", "?"))
+                continue
             msc = WinScsi(self.kernel, path, handle)
             try:
-                if self.kernel.bus_type(handle) == "other":
-                    found.append((path, None, None, None))
-                    continue
                 try:
                     vendor, product, rev = Uboot(msc).inquiry()
                 except ScsiError:
                     found.append((path, "?", "?", "?"))
                     continue
                 found.append((path, vendor, product, rev))
-                if pedal is None and vendor == "WL82" and product.startswith("UBOOT"):
+                if pedal is None and vendor == "WL82" and product.startswith("UBOOT1.00"):
                     pedal = path
             finally:
                 msc.close()

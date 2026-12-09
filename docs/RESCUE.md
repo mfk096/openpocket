@@ -133,7 +133,7 @@ The two backups' times are consistent with a read-only run followed by the `--wr
 | `libusb not found` | `brew install libusb` (or set `LIBUSB_PATH`). |
 | `cannot take the interface from macOS (LIBUSB_ERROR_ACCESS)` | Run the command with `sudo`. |
 | Waits forever | The pedal is not in UBOOT right now. It is there about 44 s out of every 70 s while it loops; check `ioreg -p IOUSB` for `WL80UBOOT1.00`, a data cable and a direct port. |
-| `REFUSED` | A safety check stopped it; the message names which. Nothing was written. |
+| `REFUSED` | A safety check stopped it; the message names which. A refusal before the first erase wrote nothing. `reads back differently` means that sector was erased; rerun `--write`. |
 | `gave up after N tries` | The pedal kept leaving UBOOT before the run could finish. Rerun: it resumes. |
 | Still nothing | The SD-card recovery in `flash/` (fm1buddy on an ESP32-S3) is the other route. |
 
