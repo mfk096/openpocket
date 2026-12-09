@@ -18,7 +18,7 @@
 #   make wasm       the engine as WebAssembly for the simulator's sound (tools/sim/px_engine.wasm, committed)
 #   make render IN=guitar.wav [OUT=out.wav] [PRESET=1]   a WAV through the engine
 #   make appimage [DUMP=fm1-1.bin]   fm1-300.bin for the SD-card recovery
-#   make rescue [ARGS=..]   restore a looping BlackBox from its UBOOT state, read-only (needs sudo and libusb: docs/RESCUE.md)
+#   make rescue [ARGS=..]   restore a BlackBox from its UBOOT state, read-only (macOS: sudo and libusb, docs/RESCUE.md; Windows: RESCUE.bat, docs/RESCUE-WINDOWS.md)
 #   make rescue-write [ARGS=..]   the same, writing the official firmware back (run `make rescue` first)
 #   make rescue-check   the UBOOT rescue tool (tools/uboot_rescue.py) against a simulated pedal; needs only Python 3
 # `make NATIVE=1 build` skips Docker (toolchain installed with firmware/setup.sh).

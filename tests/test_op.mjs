@@ -136,6 +136,11 @@ assert.deepEqual(rc.calls.at(-1).slice(-4), ["tools/uboot_rescue.py", "--write",
 rc = rescueCalls(["rescue", "--check"]);
 assert.equal(rc.calls.at(-1)[0], "python3", "--check needs no sudo");
 assert.ok(rc.calls.every((c) => c[0] !== "sudo"));
+rc = rescueCalls(["rescue", "--package", "BlackBox_023.fwsc"], { OP_PLATFORM: "win32" });
+assert.equal(rc.status, 0);
+assert.equal(rc.calls.at(-1)[0], "python3", "Windows rescue does not go through sudo");
+assert.deepEqual(rc.calls.at(-1).slice(-3), ["tools/uboot_rescue.py", "--package", "BlackBox_023.fwsc"]);
+assert.ok(rc.calls.every((c) => c[0] !== "sudo"));
 rmSync(rlog, { force: true });
 op(["doctor"], { path: `${fakebin}:${rescuebin}` });
 assert.deepEqual(readFileSync(rlog, "utf8").trim().split("\n").at(-1).split("\t"), ["python3", "tools/uboot_rescue.py", "--check"], "doctor checks the rescue prerequisites");

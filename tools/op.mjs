@@ -7,7 +7,7 @@
 //   node tools/op.mjs log [--follow] [--json] [--wait SEC] [--scan SEC]   (reads a connected pedal's state: docs/BLE-TEST.md)
 //   node tools/op.mjs dsp [--presets A,B] [--seconds SEC] [--json]   (the DSP's load, late blocks and bypass per preset, over USB)
 //   node tools/op.mjs render in.wav [out.wav] [preset]   |   node tools/op.mjs appimage [fm1-1.bin]
-//   node tools/op.mjs rescue [--write] [options]   (restore a looping BlackBox from its UBOOT state; read-only without --write; docs/RESCUE.md)
+//   node tools/op.mjs rescue [--write] [options]   (restore a BlackBox from UBOOT; read-only without --write; docs/RESCUE.md, Windows: docs/RESCUE-WINDOWS.md)
 //   node tools/op.mjs rescue-check   (the UBOOT rescue tool against a simulated pedal: Python 3 only, no Docker)
 //   node tools/op.mjs sim [--port 8766] [--flash FILE] [--reset] | --update FLASH.bin   the hosted simulated pedal
 //   node tools/op.mjs wasm   the engine as WebAssembly for the simulated pedal's sound (tools/sim/px_engine.wasm)
@@ -119,17 +119,24 @@ const commands = {
     if (r.error) fail("Python 3 is needed to serve the installer offline (python.org).");
     return r.status ?? 0;
   },
-  rescue(args) {                               // read-only unless --write; macOS needs root to take the pedal from its own driver
-    if (process.platform === "win32") fail("the rescue runs on macOS or Linux (it needs libusb and root). See docs/RESCUE.md.");
+  rescue(args) {                               // read-only unless --write. Windows: SCSI pass-through, no sudo. macOS: sudo for libusb.
+    const win = process.env.OP_PLATFORM === "win32" || process.platform === "win32";
+    if (win) {
+      console.log(`rescue: ${args.includes("--write") ? "WRITE" : "read-only"} run. On Windows, RESCUE.bat from an administrator prompt does this (docs/RESCUE-WINDOWS.md).`);
+      return exec(python[0], [...python.slice(1), "tools/uboot_rescue.py", ...args]);
+    }
     const root_ = typeof process.getuid === "function" && process.getuid() === 0;
     const cmd = root_ || args.includes("--check") ? python : ["sudo", ...python];
     if (cmd[0] === "sudo") console.log(`rescue: ${args.includes("--write") ? "WRITE" : "read-only"} run; sudo asks for your password, then the tool waits for the pedal in its UBOOT state`);
     return exec(cmd[0], [...cmd.slice(1), "tools/uboot_rescue.py", ...args]);
   },
   "rescue-check"() {
-    const r = spawnSync(python[0], [...python.slice(1), "tests/test_uboot_rescue.py"], { stdio: "inherit", cwd: root });
-    if (r.error) fail("Python 3 is needed for the rescue tool tests (python.org).");
-    return r.status ?? 1;
+    for (const file of ["tests/test_uboot_rescue.py", "tests/test_usb_key.py"]) {
+      const r = spawnSync(python[0], [...python.slice(1), file], { stdio: "inherit", cwd: root });
+      if (r.error) fail("Python 3 is needed for the rescue tool tests (python.org).");
+      if ((r.status ?? 1) !== 0) return r.status ?? 1;
+    }
+    return 0;
   },
   sim: (args) => exec(process.execPath, ["tools/sim.mjs", ...args]),   // the host's own Node and C compiler: no container
   wasm: () => inContainer(["sh", "engine/wasm.sh"]),

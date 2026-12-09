@@ -1,5 +1,7 @@
 # Rescuing a crash-looping BlackBox from a Mac (no extra hardware)
 
+Windows, and a pedal that does not appear as a USB device at all: [RESCUE-WINDOWS.md](RESCUE-WINDOWS.md).
+
 Use this when the pedal restarts in a loop and the installer's rescue mode cannot finish. Between crashes the pedal sits
 about 44 seconds in the JieLi mask-ROM USB boot state ("UBOOT": USB 4C4A:8057, shown by macOS as `WL80UBOOT1.00`). The
 mask ROM is chip ROM, so it cannot be damaged. `tools/uboot_rescue.py` waits for that state, loads JieLi's RAM loader and
@@ -112,9 +114,10 @@ The two backups' times are consistent with a read-only run followed by the `--wr
 ## Safety rules
 
 - The default is read-only. Writing needs `--write`.
-- Writes are limited to whole 4 KiB sectors in `[0x4000, end of the image)`; for the BlackBox package that is
-  `[0x4000, 0xA3000)`. The end comes from the package and can never be above `0xFF000`. The head `[0, 0x4000)` (header,
-  second-stage boot loader, chip key) and everything above the image (Bluetooth trims, user data) are never touched.
+- Writes are limited to whole 4 KiB sectors in `[0x4000, end of the image)`; for the classic BlackBox package that is
+  `[0x4000, 0xA3000)`, and for official V23 it is `[0x4000, 0x9F000)` (that range includes the V22+ bootloader tail). The
+  end comes from the package and can never be above `0xFF000`. The head `[0, 0x4000)` (header, the start of the boot
+  loader, chip key) and everything above the image (Bluetooth trims, user data) are never touched.
 - Only a fixed list of loader commands can be sent. Chip erase (`FB02`) and key burn (`FC12`) are not on it. In a read-only
   run the erase and write commands are not on it either.
 - It stops without writing when the device is not `WL82 UBOOT1.00`, the chip key is not `0x980F`, the flash is not 1 MiB, or

@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""uboot_rescue.py - restore the official firmware of a crash-looping M-VAVE BlackBox from a Mac, with no extra hardware.
+"""uboot_rescue.py - restore the official firmware of an M-VAVE BlackBox from its UBOOT state.
 
-Between crashes the pedal sits about 44 s in the JieLi mask-ROM USB boot state (USB 4C4A:8057, "WL80UBOOT1.00"): a USB
-Mass Storage device with vendor SCSI commands. This tool waits for it, loads JieLi's RAM loader (wl82loader.bin) and
-rewrites the app area of the flash from the official package. See docs/RESCUE.md for the full walkthrough.
+Between crashes a looping pedal sits about 44 s in the JieLi mask-ROM USB boot state (USB 4C4A:8057, "WL82 UBOOT1.00"):
+a USB Mass Storage device with vendor SCSI commands. This tool waits for it, loads JieLi's RAM loader (wl82loader.bin)
+and rewrites from 0x4000 to the end of the official image. On a BlackBox V22 or V23 that range includes the bootloader
+tail [0x4000, 0x5CA0) which an older OpenPocket install overwrote. See docs/RESCUE.md (macOS) and
+docs/RESCUE-WINDOWS.md (Windows, and the case where no USB device appears at all).
 
   tools/uboot_rescue.py                      read-only: steps 1 to 4 below, nothing is ever written to the flash
   tools/uboot_rescue.py --write              the rescue (needs the read-only run to have passed)
-  options: --package FILE.fwsc (default ~/Documents/BlackBox (2).fwsc, BlackBox_016)  |  --image flash.bin
+  options: --package FILE.fwsc (default ~/Documents/BlackBox (2).fwsc, BlackBox_016; V22 and V23 are accepted)
+           --image flash.bin  --extract OUT.bin  --diagnose  --log FILE
            --loader FILE  --backup-dir DIR (default ~/OpenPocket-rescue)  --attempts N (default 10)
 
-One-time install (macOS): `brew install libusb`. Nothing else: Python 3 and its standard library only (libusb is called
-through ctypes; no pip packages). macOS keeps its own mass-storage driver on the pedal, so libusb needs root to take the
-interface: start the tool with `sudo` (it waits for the pedal by itself, start it BEFORE the pedal reaches UBOOT).
+macOS: `brew install libusb`, then run with sudo (the mass-storage driver owns the device). Windows: no driver to
+install and no libusb; an administrator Command Prompt runs RESCUE.bat, which uses SCSI pass-through. Python 3 and
+its standard library only.
 
 Steps, in this order (a rerun starts again at step 1 and resumes: only the sectors that still differ are written):
   1 wait for 4C4A:8057 and start the moment it appears; SCSI INQUIRY must answer WL82 / UBOOT1.00
@@ -25,7 +28,7 @@ Steps, in this order (a rerun starts again at step 1 and resumes: only the secto
 Guards that cannot be switched off: no write outside [0x4000, end of the image) with the end never above 0xFF000; a
 whitelist of loader commands (no chip erase FB02, no key burn FC12); the chip key and the flash size must match.
 """
-import argparse, ctypes, ctypes.util, hashlib, os, pwd, struct, sys, time, urllib.request
+import argparse, ctypes, ctypes.util, hashlib, os, struct, sys, time, urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -48,16 +51,27 @@ IO = 512
 WRITE_FROM = 0x4000
 WRITE_LIMIT = 0xFF000
 
+WINDOWS = os.name == "nt"
+
+
+def as_root():
+    """macOS / Linux: running as root (under sudo). Windows has no root; an administrator is is_admin()."""
+    return not WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def user_home():
-    """The home of the person who typed sudo, not root's."""
+    """The home of the person who typed sudo, not root's. Windows has no pwd module."""
     name = os.environ.get("SUDO_USER")
-    return Path(pwd.getpwnam(name).pw_dir) if os.geteuid() == 0 and name else Path.home()
+    if as_root() and name:
+        import pwd                      # POSIX only, and only when we are root with SUDO_USER
+        return Path(pwd.getpwnam(name).pw_dir)
+    return Path.home()
 
 
 def hand_back(path):
     """Under sudo, give a file or folder we create back to the person who typed it."""
     uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-    if os.geteuid() == 0 and uid and gid:
+    if as_root() and uid and gid:
         os.chown(path, int(uid), int(gid))
 
 
@@ -297,6 +311,8 @@ def rescue_pass(dev, loader, image, write, save_backup, log):
     window = dev.window or Window.for_image(len(image))
     todo = [a for a in range(window.lo, window.hi, SECTOR) if flash[a:a + SECTOR] != image[a:a + SECTOR]]
     log(f"{len(todo)} of {(window.hi - window.lo) // SECTOR} sectors in [{window.lo:#x}, {window.hi:#x}) differ")
+    if window.hi < 0xA3000:
+        log(f"[{window.hi:#x}, 0xA3000) is outside this image and is not written")
     if write:
         for n, addr in enumerate(todo, 1):
             dev.write_sector(addr, image[addr:addr + SECTOR])
@@ -340,7 +356,10 @@ def rescue(open_device, loader, image, write, backup_dir, attempts, log, clock=t
 
 # ---------------------------------------------------------------- the image and the loader
 def load_image(package=None, image=None):
-    """flash.bin of the official package (every CRC verified first) or a raw flash image."""
+    """flash.bin of the official package (every CRC verified first, V22 and V23 included) or a raw flash image.
+
+    A raw image whose own head is the V22+ layout must also pass the app-area CRCs. That is the bootloader tail
+    [0x4000, 0x5CA0): a bad image there would be written over the only copy of that tail."""
     if image:
         try:
             data = Path(image).read_bytes()
@@ -350,14 +369,42 @@ def load_image(package=None, image=None):
         path = Path(package or DEFAULT_PACKAGE).expanduser()
         if not path.exists():
             raise RescueError(f"{path} not found: pass --package FILE.fwsc (the official BlackBox package) or --image flash.bin")
-        _, L, _, u = pocketx_fw.load(path)
-        bad = [k for k, v in pocketx_fw.package_checks(L, u).items() if not v]
+        try:
+            data, _, checks = pocketx_fw.package_flash(path)
+        except OSError as e:
+            raise RescueError(f"cannot read {path}: {e.strerror}")
+        bad = [k for k, v in checks.items() if not v]
         if bad:
             raise RescueError(f"{path}: CRC check failed ({', '.join(bad)}); not using it")
-        entry = next(e for e in u["ents"] if e["name"] == "flash.bin")
-        data = L[entry["off"]:entry["off"] + entry["len"]]
-    Window.for_image(len(data))
+    check_image(data)
     return data
+
+
+def check_image(data):
+    """Size window, and for a V22+ head the app-area CRCs. Returns describe_flash()."""
+    info = pocketx_fw.describe_flash(data)
+    if info["broken"]:
+        raise GuardError("the image head names an app area that does not decrypt; refusing")
+    if info["v22"]:
+        if not info["uboot_end"] or info["uboot_end"] > len(data):
+            raise GuardError("this V22+ image does not cover its own bootloader; refusing")
+        base = info["base"]
+        dec = pocketx_fw.flash_decrypt(data, base)
+        bad = [k for k, v in pocketx_fw.flash_checks(dec, pocketx_fw.flash_parse(dec, base), base).items() if not v]
+        if bad:
+            raise GuardError("this V22+ image failed its own app-area checks (" + ", ".join(bad)
+                             + "); refusing so the bootloader tail is not overwritten")
+        if base <= WRITE_FROM:
+            raise GuardError(f"V22+ app area at {base:#x} is not past {WRITE_FROM:#x}; refusing")
+    Window.for_image(len(data))
+    return info
+
+
+def layout_line(info, size):
+    if info["v22"]:
+        return (f"V22+ layout: bootloader through {info['uboot_end']:#x}, app at {info['base']:#x}; "
+                f"the write restores [{WRITE_FROM:#x}, {size:#x}), including the bootloader tail OpenPocket overwrote")
+    return f"classic layout: app area at {info['base']:#x}; the write is [{WRITE_FROM:#x}, {size:#x})"
 
 
 def get_loader(path=None):
@@ -481,7 +528,7 @@ class Libusb:
         handle = ctypes.c_void_p()
         code = self.lib.libusb_open(dev, ctypes.byref(handle))
         if code in (E_ACCESS, E_BUSY, E_NOT_SUPPORTED):
-            raise RescueError(f"cannot open the pedal ({self.name(code)}). {ROOT_HINT if os.geteuid() == 0 else SUDO_HINT}")
+            raise RescueError(f"cannot open the pedal ({self.name(code)}). {ROOT_HINT if as_root() else SUDO_HINT}")
         if code < 0:
             return None
         buf = ctypes.create_string_buffer(512)
@@ -494,7 +541,7 @@ class Libusb:
         code = self.lib.libusb_claim_interface(handle, iface)
         if code in (E_ACCESS, E_BUSY, E_NOT_SUPPORTED):
             self.lib.libusb_close(handle)
-            raise RescueError(f"cannot take the interface from macOS ({self.name(code)}). {ROOT_HINT if os.geteuid() == 0 else SUDO_HINT}")
+            raise RescueError(f"cannot take the interface from macOS ({self.name(code)}). {ROOT_HINT if as_root() else SUDO_HINT}")
         if code < 0:
             self.lib.libusb_close(handle)
             return None
@@ -546,81 +593,354 @@ class LibusbMsc:
         return data
 
 
+# ---------------------------------------------------------------- Windows: its own mass-storage driver, SCSI pass-through
+# Windows keeps its mass-storage driver on the pedal as macOS does, but lets an administrator send any SCSI command
+# through it (IOCTL_SCSI_PASS_THROUGH_DIRECT): no libusb, no Zadig, no driver change. kagaimiq/jl-uboot-tool
+# (scsiio/win32port.py) reaches these chips the same way. The scan asks the bus type first and sends INQUIRY only to
+# USB disks (or to a disk whose bus type cannot be read), so an internal disk is opened and closed without a command.
+IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x4D014
+IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
+SCSI_DATA_OUT, SCSI_DATA_IN, SCSI_DATA_NONE = 0, 1, 2
+BUS_TYPE_USB = 0x07
+# CreateFile / DeviceIoControl errors that mean the pedal left the bus: file or path not found, not ready, no such
+# device, device not connected
+WIN_GONE = frozenset({2, 3, 21, 433, 1167})
+ADMIN_HINT = ("Windows lets only an administrator send these commands to the pedal: open a Command Prompt as "
+              "administrator (right-click Start, Terminal (Admin)) and run RESCUE.bat there (docs/RESCUE-WINDOWS.md)")
+NO_UBOOT = ("No WL82 UBOOT disk is on this computer (USB 4C4A:8057). Nothing was written. If the screen stays black "
+            "and Windows shows no new USB device at all, the mask ROM did not fall back to UBOOT: the V22/V23 "
+            "bootloader tail was overwritten and the ROM jumped into it. See docs/RESCUE-WINDOWS.md, the USB_KEY handoff.")
+
+
+class SPTD(ctypes.Structure):
+    """SCSI_PASS_THROUGH_DIRECT (ntddscsi.h). ctypes lays it out as MSVC does: 56 bytes on 64-bit Windows, the
+    DataBuffer pointer 8-byte aligned."""
+    _fields_ = [("Length", ctypes.c_uint16), ("ScsiStatus", ctypes.c_uint8), ("PathId", ctypes.c_uint8),
+                ("TargetId", ctypes.c_uint8), ("Lun", ctypes.c_uint8), ("CdbLength", ctypes.c_uint8),
+                ("SenseInfoLength", ctypes.c_uint8), ("DataIn", ctypes.c_uint8), ("DataTransferLength", ctypes.c_uint32),
+                ("TimeOutValue", ctypes.c_uint32), ("DataBuffer", ctypes.c_void_p), ("SenseInfoOffset", ctypes.c_uint32),
+                ("Cdb", ctypes.c_uint8 * 16)]
+
+
+class StorageQuery(ctypes.Structure):
+    _fields_ = [("PropertyId", ctypes.c_int), ("QueryType", ctypes.c_int), ("AdditionalParameters", ctypes.c_byte * 1)]
+
+
+class StorageDescriptor(ctypes.Structure):
+    """The head of STORAGE_DEVICE_DESCRIPTOR. BusType is the byte at offset 28."""
+    _fields_ = [("Version", ctypes.c_uint32), ("Size", ctypes.c_uint32), ("DeviceType", ctypes.c_uint8),
+                ("DeviceTypeModifier", ctypes.c_uint8), ("RemovableMedia", ctypes.c_uint8),
+                ("CommandQueueing", ctypes.c_uint8), ("VendorIdOffset", ctypes.c_uint32),
+                ("ProductIdOffset", ctypes.c_uint32), ("ProductRevisionOffset", ctypes.c_uint32),
+                ("SerialNumberOffset", ctypes.c_uint32), ("BusType", ctypes.c_uint8)]
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+class Kernel32:
+    """The kernel32 calls the transport needs. Each failure carries its Windows error code."""
+
+    GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
+
+    def __init__(self):
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        v, u32 = ctypes.c_void_p, ctypes.c_uint32
+        self.create = k.CreateFileW
+        self.create.argtypes, self.create.restype = [ctypes.c_wchar_p, u32, u32, v, u32, u32, v], v
+        self.ioctl_ = k.DeviceIoControl
+        self.ioctl_.argtypes = [v, u32, v, u32, v, u32, ctypes.POINTER(u32), v]
+        self.ioctl_.restype = ctypes.c_int
+        self.close_ = k.CloseHandle
+        self.close_.argtypes, self.close_.restype = [v], ctypes.c_int
+
+    def open(self, path, write=False):
+        """A handle to the disk or volume at path, or OSError(winerror). write=False is GENERIC_READ only."""
+        access = self.GENERIC_READ | (self.GENERIC_WRITE if write else 0)
+        h = self.create(path, access, 3, None, 3, 0, None)   # share read | write, OPEN_EXISTING
+        if h is None or h == ctypes.c_void_p(-1).value:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"CreateFile {path}: Windows error {err}")
+        return h
+
+    def ioctl(self, handle, sptd):
+        """IOCTL_SCSI_PASS_THROUGH_DIRECT in place on sptd: 0, or the Windows error code."""
+        n = ctypes.c_uint32()
+        size = ctypes.sizeof(sptd)
+        ok = self.ioctl_(handle, IOCTL_SCSI_PASS_THROUGH_DIRECT, ctypes.byref(sptd), size, ctypes.byref(sptd), size,
+                         ctypes.byref(n), None)
+        return 0 if ok else ctypes.get_last_error() or -1
+
+    def bus_type(self, handle):
+        """'usb', 'other', or None when the storage query cannot be answered (the caller then sends INQUIRY)."""
+        query = StorageQuery()
+        desc = StorageDescriptor()
+        n = ctypes.c_uint32()
+        ok = self.ioctl_(handle, IOCTL_STORAGE_QUERY_PROPERTY, ctypes.byref(query), ctypes.sizeof(query),
+                         ctypes.byref(desc), ctypes.sizeof(desc), ctypes.byref(n), None)
+        if not ok or n.value < 29:
+            return None
+        return "usb" if desc.BusType == BUS_TYPE_USB else "other"
+
+    def close(self, handle):
+        self.close_(handle)
+
+
+class WinScsi:
+    """One opened disk or volume: msc.execute(cdb, out, in_len, timeout_ms) -> bytes, as LibusbMsc."""
+
+    def __init__(self, kernel, path, handle=None, write=False):
+        self.kernel, self.path = kernel, path
+        self.handle = handle if handle is not None else kernel.open(path, write=write)
+
+    def close(self):
+        if self.handle is not None:
+            self.kernel.close(self.handle)
+            self.handle = None
+
+    def execute(self, cdb, out, in_len, timeout=2000):
+        s = SPTD()
+        s.Length, s.TargetId, s.CdbLength = ctypes.sizeof(SPTD), 1, len(cdb)
+        s.Cdb[:len(cdb)] = cdb
+        s.TimeOutValue = max(1, -(-timeout // 1000))                # seconds, at least 1
+        if out is not None:
+            buf = ctypes.create_string_buffer(bytes(out), len(out))
+            s.DataIn, s.DataTransferLength = SCSI_DATA_OUT, len(out)
+        elif in_len:
+            buf = ctypes.create_string_buffer(in_len)
+            s.DataIn, s.DataTransferLength = SCSI_DATA_IN, in_len
+        else:
+            buf = None
+            s.DataIn = SCSI_DATA_NONE
+        s.DataBuffer = ctypes.cast(buf, ctypes.c_void_p).value if buf is not None else None
+        err = self.kernel.ioctl(self.handle, s)
+        if err in WIN_GONE:
+            raise DeviceGone("the pedal left the bus")
+        if err:
+            raise ScsiError(f"SCSI pass-through: Windows error {err}")
+        if s.ScsiStatus:
+            raise ScsiError("command failed")
+        return buf.raw[:s.DataTransferLength] if out is None and in_len else b""
+
+
+class WinDisks:
+    """Finds the pedal: the USB disk that answers INQUIRY as WL82 UBOOT1.00. A disk Windows reports as not USB is
+    closed without INQUIRY. The probe handle is read-only; only the pedal is reopened for write."""
+    POLL = 0.25
+    PATHS = ([rf"\\.\PhysicalDrive{i}" for i in range(32)] + [rf"\\.\{c}:" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+             + [rf"\\.\HarddiskVolume{i}" for i in range(1, 64)])
+
+    def __init__(self, kernel=None):
+        if kernel is None:
+            if not is_admin():
+                raise RescueError(ADMIN_HINT)
+            kernel = Kernel32()
+        self.kernel = kernel
+
+    def _scan(self):
+        """(path, vendor, product, revision) for every disk we could ask, and the path of the pedal or None.
+
+        The probe handle is read-only and is closed before this returns. vendor is None for a disk whose bus type
+        is not USB: it was not sent INQUIRY."""
+        found = []
+        pedal = None
+        for path in self.PATHS:
+            try:
+                handle = self.kernel.open(path, write=False)
+            except OSError:
+                continue
+            msc = WinScsi(self.kernel, path, handle)
+            try:
+                if self.kernel.bus_type(handle) == "other":
+                    found.append((path, None, None, None))
+                    continue
+                try:
+                    vendor, product, rev = Uboot(msc).inquiry()
+                except ScsiError:
+                    found.append((path, "?", "?", "?"))
+                    continue
+                found.append((path, vendor, product, rev))
+                if pedal is None and vendor == "WL82" and product.startswith("UBOOT"):
+                    pedal = path
+            finally:
+                msc.close()
+        return found, pedal
+
+    def open_pedal(self):
+        """The pedal's disk, opened read-write, or None when it is not there (yet)."""
+        _, path = self._scan()
+        if path is None:
+            return None
+        try:
+            return WinScsi(self.kernel, path, self.kernel.open(path, write=True))
+        except OSError as e:
+            # The probe already saw UBOOT. Access denied is not "the pedal left": say so instead of waiting forever.
+            if getattr(e, "winerror", None) == 5 or e.errno == 5:
+                raise RescueError(f"{ADMIN_HINT} ({path})")
+            return None
+
+
 def wait_for_pedal(usb, log):
-    """Poll until 4C4A:8057 is on the bus; claim it at once (the UBOOT window is only about 44 s)."""
+    """Poll until the pedal is on the bus; claim it at once (the UBOOT window is only about 44 s)."""
     announced = False
     while True:
         msc = usb.open_pedal()
         if msc:
             return msc
         if not announced:
-            log("waiting for the pedal in its UBOOT state (USB 4C4A:8057; plug it straight into this Mac)")
+            where = "this computer" if WINDOWS else "this Mac"
+            extra = " If Windows offers to format a drive, click Cancel." if WINDOWS else ""
+            log(f"waiting for the pedal in its UBOOT state (USB 4C4A:8057; plug it straight into {where}).{extra}")
+            if WINDOWS:
+                log(NO_UBOOT)
             announced = True
-        time.sleep(0.05)
+        time.sleep(usb.POLL if hasattr(usb, "POLL") else 0.05)
+
+
+def transport():
+    """This computer's way to the pedal: Windows' own driver through SCSI pass-through, else libusb."""
+    return WinDisks() if WINDOWS else Libusb()
 
 
 def check(a):
     """Prerequisites, one line each, for `op.mjs doctor`; exit 1 only when the tool cannot run at all."""
     bad = 0
-    try:
-        Libusb()
-        print("ok   libusb found")
-    except RescueError as e:
-        print(f"FAIL {e}")
-        bad = 1
+    if WINDOWS:
+        print("ok   Windows: no driver to install (Windows' own mass-storage driver, SCSI pass-through)")
+    else:
+        try:
+            Libusb()
+            print("ok   libusb found")
+        except RescueError as e:
+            print(f"FAIL {e}")
+            bad = 1
     package = Path(a.package or DEFAULT_PACKAGE).expanduser()
     print(f"ok   official package {package}" if a.image or package.exists() else
           f"note official package not found at {package}: pass --package FILE.fwsc (the BlackBox package from M-VAVE)")
     print("ok   wl82loader.bin cached" if LOADER_CACHE.exists() else "note wl82loader.bin is downloaded on the first run (SHA-256 checked)")
-    if os.geteuid() != 0:
+    if WINDOWS and not is_admin():
+        print("note the rescue needs an administrator: run RESCUE.bat from a Command Prompt opened as administrator")
+    elif not WINDOWS and not as_root():
         print("note the rescue needs root to take the pedal from macOS's mass-storage driver: `make rescue` asks for your password (sudo)")
     return bad
 
 
+def diagnose(kernel=None, out=print):
+    """List what this Windows machine can see. Nothing is written. On any other OS, point at the right document."""
+    if not WINDOWS and kernel is None:
+        out("diagnose: this computer is not Windows. The rescue here uses libusb (docs/RESCUE.md).")
+        out("A BlackBox that never enumerates on Windows needs docs/RESCUE-WINDOWS.md (USB_KEY handoff).")
+        return 0
+    try:
+        disks = WinDisks(kernel)
+    except RescueError as e:
+        out(f"FAIL {e}")
+        return 1
+    found, pedal = disks._scan()
+    out(f"administrator: {'yes' if kernel is not None or is_admin() else 'no'}")
+    if not found:
+        out(NO_UBOOT)
+        return 2
+    for path, vendor, product, rev in found:
+        if vendor is None:
+            out(f"skip {path}: not a USB disk")
+        else:
+            mark = "  <-- the pedal" if path == pedal else ""
+            out(f"INQUIRY {path}: {vendor} {product} {rev}{mark}")
+    if pedal is None:
+        out(NO_UBOOT)
+        return 2
+    out("The pedal is in UBOOT. A read-only rescue can run now (RESCUE.bat --package FILE.fwsc).")
+    return 0
+
+
+def _logger(path):
+    fh = open(path, "a", encoding="utf-8") if path else None
+    t0 = [time.monotonic()]
+
+    def log(m):
+        line = f"[{time.monotonic() - t0[0]:6.1f}s] {m}"
+        print(line, flush=True)
+        if fh:
+            fh.write(line + "\n")
+            fh.flush()
+
+    def reset():
+        t0[0] = time.monotonic()
+
+    return log, reset, fh
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Restore the official firmware of a crash-looping BlackBox from its UBOOT state.")
-    ap.add_argument("--check", action="store_true", help="only check the prerequisites (libusb, package, loader, root) and exit")
+    ap = argparse.ArgumentParser(description="Restore the official firmware of a BlackBox from its UBOOT state.")
+    ap.add_argument("--check", action="store_true", help="only check the prerequisites and exit")
+    ap.add_argument("--diagnose", action="store_true", help="list USB disks and say whether UBOOT is present; writes nothing")
     ap.add_argument("--write", action="store_true", help="really write the flash (default: read-only, steps 1 to 4)")
     src = ap.add_mutually_exclusive_group()
-    src.add_argument("--package", help="official .fwsc package (default ~/Documents/BlackBox (2).fwsc)")
+    src.add_argument("--package", help="official .fwsc package (default ~/Documents/BlackBox (2).fwsc); V22 and V23 are accepted")
     src.add_argument("--image", help="raw flash image (flash.bin) instead of a package")
+    ap.add_argument("--extract", help="write the raw flash image to this file and exit; nothing is sent to the pedal")
     ap.add_argument("--loader", help="wl82loader.bin (default: download once into build/cache/)")
     ap.add_argument("--backup-dir", default=str(DEFAULT_BACKUPS), help="where the flash backup goes (default ~/OpenPocket-rescue)")
     ap.add_argument("--attempts", type=int, default=10, help="UBOOT windows to try before giving up (default 10)")
+    ap.add_argument("--log", help="also append every line to this file")
     a = ap.parse_args(argv)
     if a.check:
         return check(a)
+    if a.diagnose:
+        log, _, fh = _logger(a.log)
+        try:
+            return diagnose(out=log)
+        finally:
+            if fh:
+                fh.close()
 
-    t0 = [time.monotonic()]
-    log = lambda m: print(f"[{time.monotonic() - t0[0]:6.1f}s] {m}", flush=True)
+    log, reset, fh = _logger(a.log)
     try:
-        image = load_image(a.package, a.image)
-        loader = get_loader(a.loader)
-        log(f"image {len(image):#x} bytes, loader {LOADER_SHA256[:8]}... verified; "
-            + ("WRITE mode" if a.write else "read-only mode: nothing will be written"))
-        usb = Libusb()
+        try:
+            image = load_image(a.package, a.image)
+            info = pocketx_fw.describe_flash(image)
+            if a.extract:
+                Path(a.extract).write_bytes(image)
+                log(f"extracted {a.extract}: {len(image):#x} bytes, sha256 {hashlib.sha256(image).hexdigest()}")
+                log(layout_line(info, len(image)))
+                log("nothing was sent to the pedal")
+                return 0
+            loader = get_loader(a.loader)
+            log(f"image {len(image):#x} bytes, sha256 {hashlib.sha256(image).hexdigest()[:16]}, "
+                f"loader {LOADER_SHA256[:8]}... verified; "
+                + ("WRITE mode" if a.write else "read-only mode: nothing will be written"))
+            log(layout_line(info, len(image)))
+            usb = transport()
 
-        def open_device():
-            msc = wait_for_pedal(usb, log)
-            t0[0] = time.monotonic()
-            log("pedal found")
-            return msc
+            def open_device():
+                msc = wait_for_pedal(usb, log)
+                reset()
+                log("pedal found")
+                return msc
 
-        n, saved = rescue(open_device, loader, image, a.write, Path(a.backup_dir).expanduser(), a.attempts, log)
-    except GuardError as e:
-        print(f"\nREFUSED: {e}", file=sys.stderr)
-        return 2
-    except RescueError as e:
-        print(f"\nERROR: {e}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("\nstopped; rerunning resumes where it stopped", file=sys.stderr)
-        return 130
-    if a.write:
-        print(f"\nDone: {n} sectors written and verified. Power-cycle the pedal. Backup: {saved[0]}")
-    else:
-        print(f"\nRead-only run finished, nothing was written. {n} sectors differ from the image. Backup: {saved[0]}")
-    return 0
+            n, saved = rescue(open_device, loader, image, a.write, Path(a.backup_dir).expanduser(), a.attempts, log)
+        except GuardError as e:
+            print(f"\nREFUSED: {e}", file=sys.stderr)
+            return 2
+        except RescueError as e:
+            print(f"\nERROR: {e}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\nstopped; rerunning resumes where it stopped", file=sys.stderr)
+            return 130
+        if a.write:
+            print(f"\nDone: {n} sectors written and verified. Power-cycle the pedal. Backup: {saved[0]}")
+        else:
+            print(f"\nRead-only run finished, nothing was written. {n} sectors differ from the image. Backup: {saved[0]}")
+        return 0
+    finally:
+        if fh:
+            fh.close()
 
 
 if __name__ == "__main__":
