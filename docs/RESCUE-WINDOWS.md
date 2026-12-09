@@ -179,6 +179,6 @@ If Windows shows no USB device at all, the ROM did not fall back to UBOOT. The f
 ## What was checked without a pedal
 
 - Official V23 `BlackBox.fwsc` from the third-party archive (SHA-256 above) parses: every CRC `package_checks` reports is true, `flash.bin` is `0x9F000` bytes, app area at `0x6000`, bootloader through `0x5CA0`. The file was not committed.
-- A synthetic V22-shaped image is refused when its app CRC is broken, and a simulated pedal gets its `[0x4000, 0x5CA0)` tail back on `--write` and not on a read-only run. Bytes above the image stay. The head is not written.
+- A synthetic V22-shaped image is refused when its app CRC is broken, and when a byte in the bootloader tail or in `isd_config` does not match that file's own CRC. A simulated pedal gets its `[0x4000, 0x5CA0)` tail back on `--write` and not on a read-only run. Bytes above the image stay. The head is not written.
 - The Windows path (SCSI pass-through, administrator check, skip non-USB disks, resume after the device drops) runs against that simulator. It has not run on Windows or on a BlackBox.
 - The USB_KEY waveform and the mux-before-release order match the firmware source. `blackbox-key.uf2` compiles (pico-sdk 2.1.1, board `seeed_xiao_rp2040`) and is a valid RP2040 UF2 containing the `BLACKBOX-KEY` banner. No RP2040 was flashed here, and no BlackBox has answered this key yet.

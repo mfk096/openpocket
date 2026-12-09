@@ -174,6 +174,43 @@ def decrypted_app_base(dec):
     return CLASSIC_APP
 
 
+def bankcb_ok(blob, dcrc):
+    """A JieLi single-bank boot file: the 16-byte header and the payload are each ENC 0xFFFF from their own start.
+
+    The JLFS data CRC is the CRC16 of the deciphered header and payload together (the check in ota.c). A V22/V23
+    uboot.boot is this container and runs past 0x4000, so the raw bytes do not match the entry CRC."""
+    if len(blob) < 16 + 0x50:
+        return False
+    hdr = enc(blob[:16])
+    if crc16(hdr[:14]) != int.from_bytes(hdr[14:16], "little"):
+        return False
+    if int.from_bytes(hdr[0:2], "little") != 1:
+        return False
+    if int.from_bytes(hdr[2:4], "little") + 16 != len(blob):
+        return False
+    if int.from_bytes(hdr[4:8], "little") != 0x01C02000 or int.from_bytes(hdr[8:12], "little") != 16:
+        return False
+    payload = enc(blob[16:])
+    if crc16(payload) != int.from_bytes(hdr[12:14], "little"):
+        return False
+    return crc16(hdr + payload) == dcrc
+
+
+def head_file_checks(flash):
+    """CRCs of the head files a V22+ restore writes past 0x4000. {name: ok}.
+
+    uboot.boot is a ciphered bank, so its data CRC is bankcb_ok. isd_config.ini is stored in the clear."""
+    res = {}
+    for e in head_directory(flash):
+        end = e["addr"] + e["len"]
+        inside = e["len"] < 0x100000 and 0 <= e["addr"] and end <= len(flash)
+        if e["name"] == "uboot.boot":
+            res["uboot.boot data crc"] = inside and bankcb_ok(flash[e["addr"]:end], e["dcrc"])
+        elif e["name"] == "isd_config.ini" and e["dcrc"] != 0xFFFF:
+            res["isd_config.ini data crc"] = inside and crc16(flash[e["addr"]:end]) == e["dcrc"]
+    return res
+
+
 def describe_flash(flash):
     """Layout facts the rescue uses. v22 means the bootloader crosses 0x4000 and the app is not at 0x4000.
     broken means the head claims a non-classic app area that does not decrypt as app_area_head."""
