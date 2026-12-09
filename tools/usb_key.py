@@ -17,6 +17,7 @@ PIO_HZ = 1_000_000
 # PIO delay slots are extra cycles on top of the instruction itself. At 1 MHz one cycle is 1 us.
 CYCLES_LOW = 8            # out pins, 1  side 0  [7]
 CYCLES_HIGH = 11          # nop         side 1  [10]
+CYCLES_JMP = 1            # jmp x-- bitloop side 1: one more clock-high cycle, not after the last bit
 CYCLES_HIGH_LAST = 10     # nop         side 1  [9]
 KEY_PACKET_US = 340       # the firmware waits this long for one packet to leave the FIFO
 HANDOFF_PULSE_MS = 6000   # D+ held high this long: hand the bus to the PC anyway
@@ -43,7 +44,7 @@ def packet_edges(word=USB_KEY_WORD):
     t = 1  # set pins, 0 — both driven low for the leading edge
     bits = key_bits(word)
     for i, bit in enumerate(bits):
-        high = CYCLES_HIGH_LAST if i == len(bits) - 1 else CYCLES_HIGH
+        high = CYCLES_HIGH_LAST if i == len(bits) - 1 else CYCLES_HIGH + CYCLES_JMP
         edges.append((t, 0, bit, True))
         t += CYCLES_LOW
         edges.append((t, 1, bit, True))

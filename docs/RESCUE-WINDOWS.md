@@ -14,7 +14,7 @@
 
 ## Подготовка
 
-1. Python 3 с [python.org](https://www.python.org/downloads/). В установщике отметьте **Add python.exe to PATH**.
+1. Python 3 **64-bit** с [python.org](https://www.python.org/downloads/). В установщике отметьте **Add python.exe to PATH**. 32-битный Python на 64-битной Windows искажает структуру SCSI pass-through; скрипт тогда отказывается и ничего не открывает.
 2. Кабель с данными, напрямую в порт компьютера, не через хаб. Если Windows когда-нибудь предложит отформатировать диск — **Отмена**.
 3. Этот репозиторий, распакованный так, чтобы рядом лежали `RESCUE.bat` и папка `tools`.
 4. Официальный пакет **BlackBox V23** (файл `.fwsc`) со страницы загрузок M-VAVE. Сторонний архив `lemosss/mvave_blackbox_firmwares`, каталог `V23/BlackBox.fwsc`, совпал с такими контрольными суммами (это не подпись M-VAVE, сверьте со своим файлом с сайта):
@@ -47,11 +47,13 @@ Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_4C4A&PID_8
 
 1. Правый щелчок по Пуску → **Терминал (администратор)**.
 2. `cd /d C:\путь\к\openpocket`
-3. Только чтение. Делает полный бэкап 1 МиБ и ничего не стирает:
+3. Педаль, которая сама возвращается в UBOOT (цикл перезагрузок): сначала только чтение. Полный бэкап 1 МиБ, флеш не стирается:
 
    ```bat
    RESCUE.bat --package "C:\путь\BlackBox.fwsc"
    ```
+
+   Чёрный экран после USB_KEY так не делает. В конце команда перезапускает чип, он выходит из UBOOT и сам не возвращается. Для него файл проверяют без педали (`pocketx_fw.py info` и контрольные суммы выше), затем сразу одна команда с `--write` из шага 5. Она в той же сессии сначала пишет бэкап и сверяет голову `[0, 0x4000)` и только потом стирает первый сектор.
 
    Ждёте строки:
 
@@ -67,14 +69,14 @@ Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_4C4A&PID_8
 
    Бэкап лежит в `%USERPROFILE%\OpenPocket-rescue\`. Это единственная копия того, что было в педали. Не выкладывайте его: там заводская прошивка.
 
-4. Если вместо этого `REFUSED` — ничего не записано. Пришлите весь вывод. Частый случай: `head ... is not the image's head` значит пакет не от этой ревизии (например старый BlackBox_016 на педали V23).
+4. Если вместо этого `REFUSED` ещё до строки `written` — флеш не стирался. Пришлите весь вывод. Частый случай: `head ... is not the image's head` значит пакет не от этой ревизии (например старый BlackBox_016 на педали V23).
 5. Запись, той же командой, только с `--write`. Не отключайте кабель и питание, пока не будет `Done`:
 
    ```bat
    RESCUE.bat --write --package "C:\путь\BlackBox.fwsc"
    ```
 
-   Если педаль выпала из UBOOT посередине, запустите ту же команду ещё раз: пишутся только сектора, которые всё ещё отличаются.
+   Если педаль выпала из UBOOT посередине, или отказ говорит `reads back differently`, этот сектор уже стёрт. Запустите ту же команду с `--write` ещё раз: пишутся только сектора, которые всё ещё отличаются. Для чёрного экрана перед повтором снова нужен USB_KEY.
 6. Выключите и включите педаль. На экране должна подняться V23. Проверьте версию в M-EFCS.
 
 Пока в загрузчик OpenPocket не влита защита от V22+, **не нажимайте Install на сайте OpenPocket**: та же запись с `0x4000` снова затрёт хвост загрузчика.
@@ -87,7 +89,7 @@ RESCUE.bat --extract "C:\путь\flash.bin" --package "C:\путь\BlackBox.fws
 RESCUE.bat --package "C:\путь\BlackBox.fwsc" --log C:\путь\rescue.log
 ```
 
-`--diagnose` печатает, видит ли Windows диск `WL82 UBOOT`, и пропускает внутренние диски (им не посылается даже INQUIRY). Код выхода 0 — педаль найдена, 2 — UBOOT нет.
+`--diagnose` печатает, видит ли Windows диск `WL82 UBOOT`. Диск, у которого шина не USB, открывается только на чтение и закрывается без INQUIRY; INQUIRY уходит лишь на USB-диск, потому что Windows иначе не пропускает SCSI pass-through. Код выхода 0 — педаль найдена, 2 — UBOOT нет.
 
 ## Педаль не видна вообще
 
@@ -140,15 +142,15 @@ TS3USB221 /OE --------- GND
 **Порядок**
 
 1. Педаль выключена, аккумулятор заряжен, VBUS педали никуда не подключён.
-2. В администраторском терминале уже запущено и ждёт:
+2. В администраторском терминале уже запущено и ждёт. Для чёрного экрана сразу `--write` (отдельный прогон без `--write` израсходует единственное окно UBOOT):
 
    ```bat
-   RESCUE.bat --package "C:\путь\BlackBox.fwsc"
+   RESCUE.bat --write --package "C:\путь\BlackBox.fwsc"
    ```
 
 3. XIAO вставлен в компьютер (он сразу шлёт ключ; мультиплексор на стороне XIAO).
 4. Включите педаль тумблером. В терминале XIAO должна появиться `ack`, затем `mux=pc`. В диспетчере — `USB\VID_4C4A&PID_8057`.
-5. `RESCUE.bat` подхватит педаль сам. Дальше раздел «Если Windows видит UBOOT»: сначала без `--write`, бэкап сохранить, потом `--write`.
+5. `RESCUE.bat` подхватит педаль сам: бэкап, сверка головы, затем запись. `REFUSED` до строки `written` значит, что стирания не было.
 6. Чтобы послать ключ ещё раз, выключите педаль и переткните USB XIAO (плата сбросится). Пока мультиплексор на стороне компьютера, ключ не идёт.
 
 Если `ack` нет минуту: поменяйте местами D+ и D− только если в логе есть `D- is high, not D+`. Иначе проверьте землю, что VBUS педали не подключён, и что мультиплексор в момент включения стоит на XIAO (GP2 низкий, синий светодиод ещё не горит).
@@ -157,7 +159,7 @@ TS3USB221 /OE --------- GND
 
 Пришлите весь вывод `RESCUE.bat` (или `--log`), скрин диспетчера устройств в момент включения, SHA-256 вашего `.fwsc`, версию Windows и что делают экран и светодиоды. Бэкап `.dump.bin` храните у себя; наружу его не выкладывайте.
 
-Коды выхода `RESCUE.bat`: 0 готово, 1 не хватает Python, прав администратора или файла, 2 защита отказала и ничего не записала.
+Коды выхода `RESCUE.bat`: 0 готово, 1 не хватает 64-битного Python, прав администратора или файла, 2 защита отказала. Отказ до первого стирания ничего не записал. Отказ `reads back differently` значит, что этот сектор уже стёрт; та же команда с `--write` продолжает с места остановки.
 
 ## English
 
@@ -165,14 +167,14 @@ Same tool as the Mac rescue (`tools/uboot_rescue.py`), through Windows SCSI pass
 
 Official V22/V23 packages are accepted. The bootloader on those builds occupies `[0xA0, 0x5CA0)` and the app starts at `0x6000`. The write is `[0x4000, end of flash.bin)`. For the V23 image that end is `0x9F000`, so the overwritten tail is restored. The head `[0, 0x4000)` is never written. `[0x9F000, 0xA3000)` is left as it is.
 
-Read-only first:
+Needs 64-bit Python. A disk that is not USB is never sent INQUIRY. On a pedal that loops back into UBOOT, run read-only first. On a black-screen pedal the command restarts the chip, and it does not return to UBOOT, so check the file with `pocketx_fw.py info` and then use one `--write` session: the backup and the head check happen before the first erase.
 
 ```bat
 RESCUE.bat --package C:\path\BlackBox.fwsc
 RESCUE.bat --write --package C:\path\BlackBox.fwsc
 ```
 
-Expect `INQUIRY: WL82 UBOOT1.00`, chip key `0x980f`, `1024 KiB`, `head [0, 0x4000) matches`, a backup under `%USERPROFILE%\OpenPocket-rescue\`, then `Done` on the write. Power-cycle the pedal. Do not install OpenPocket from the website afterwards until the installer refuses V22+.
+Expect `INQUIRY: WL82 UBOOT1.00`, chip key `0x980f`, `1024 KiB`, `head [0, 0x4000) matches`, a backup under `%USERPROFILE%\OpenPocket-rescue\`, then `Done` on the write. A `REFUSED` before `written` erased nothing. `reads back differently` means that sector was erased; rerun the same `--write`. Power-cycle the pedal. Do not install OpenPocket from the website afterwards until the installer refuses V22+.
 
 If Windows shows no USB device at all, the ROM did not fall back to UBOOT. The free attempts (charge, data cable, Home+Para+right footswitch looking for `3654:7940`) are in the Russian section above. The hardware step is `rescue/blackbox-key/`: flash `blackbox-key.uf2` (pico-sdk 2.1.1, Seeed XIAO RP2040; not run on a board) onto a XIAO RP2040. It sends the USB_KEY (`0x16EF`, D+ clock, D− data) and a TS3USB221 then connects the pedal to the PC, where `RESCUE.bat` takes over. Do not connect the pedal's VBUS. The stock FM-1 Transporter firmware cannot write a V23 image.
 
@@ -180,5 +182,5 @@ If Windows shows no USB device at all, the ROM did not fall back to UBOOT. The f
 
 - Official V23 `BlackBox.fwsc` from the third-party archive (SHA-256 above) parses: every CRC `package_checks` reports is true, `flash.bin` is `0x9F000` bytes, app area at `0x6000`, bootloader through `0x5CA0`. The file was not committed.
 - A synthetic V22-shaped image is refused when its app CRC is broken, and when a byte in the bootloader tail or in `isd_config` does not match that file's own CRC. A simulated pedal gets its `[0x4000, 0x5CA0)` tail back on `--write` and not on a read-only run. Bytes above the image stay. The head is not written.
-- The Windows path (SCSI pass-through, administrator check, skip non-USB disks, resume after the device drops) runs against that simulator. It has not run on Windows or on a BlackBox.
+- The Windows path (SCSI pass-through, administrator check, 64-bit process check, INQUIRY only after a USB bus type and only on a read-write handle, resume after the device drops) runs against that simulator. A tail byte that is neither 0xFF nor inside `uboot.boot` / `isd_config.ini` is refused. It has not run on Windows or on a BlackBox.
 - The USB_KEY waveform and the mux-before-release order match the firmware source. `blackbox-key.uf2` compiles (pico-sdk 2.1.1, board `seeed_xiao_rp2040`) and is a valid RP2040 UF2 containing the `BLACKBOX-KEY` banner. No RP2040 was flashed here, and no BlackBox has answered this key yet.

@@ -302,6 +302,10 @@ def package_checks(L, u):
             base = app_base(d)
             dec = flash_decrypt(d, base)
             ok.update(flash_checks(dec, flash_parse(dec, base), base))
+            # The file CRC above covers every byte, including a V22+ bootloader tail. These two
+            # name the tail itself, so `info` shows a bootloader failure instead of only "flash.bin crc".
+            if describe_flash(d)["v22"]:
+                ok.update(head_file_checks(d))
         if e["name"] in ("ota.bin", "tail.bin"):
             ok[f"{e['name']} crc"] = crc16(d) == e["crc"]
     return ok
