@@ -3,13 +3,15 @@
 """tools/uboot_rescue.py against a simulated UBOOT pedal (tests/uboot_sim.py): protocol layer, guards, resume. No hardware.
   python3 tests/test_uboot_rescue.py [official-BlackBox.fwsc]   (the package tests are skipped without the official file)
 """
-import contextlib, io, os, random, subprocess, sys, tempfile, unittest
+import contextlib, ctypes, io, os, random, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import uboot_sim
 import uboot_rescue as ur
 import blackbox_v21_factory as factory
+import pocketx_fw
+import pxpkg
 from uboot_rescue import DeviceGone, GuardError, RescueError, ScsiError, Uboot, Window
 
 PACKAGE = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and sys.argv[1].endswith(".fwsc") else ur.DEFAULT_PACKAGE
@@ -36,6 +38,111 @@ def crashed_flash(same_sectors=(0x10, 0x11, 0x50)):
 
 def differing(flash):
     return sum(flash[a:a + SECTOR] != IMAGE[a:a + SECTOR] for a in range(0x4000, HI, SECTOR))
+
+
+def jl_entry(dcrc, addr, ln, attr, idx, name):
+    nm = name.encode() + b"\0"
+    nm = nm + bytes([0xFF]) * (16 - len(nm))
+    body = struct.pack("<HIIBBH16s", dcrc, addr, ln & 0xFFFFFFFF, attr, 0, idx, nm)
+    return struct.pack("<H", ur.crc16(body)) + body
+
+
+def v22_image(size=0x7000):
+    """A BlackBox V23-shaped flash.bin: uboot.boot through 0x5CA0, app area at 0x6000, SFC from there.
+
+    Small on purpose (default 0x7000) so a rescue test rewrites a handful of sectors, not a whole megabyte.
+    The bootloader tail [0x4000, 0x5CA0) is the repeating marker UBOOT-TAIL."""
+    flash = bytearray(b"\xFF" * size)
+    uboot = (b"UBOOT-TAIL" * (0x5C00 // 9 + 1))[:0x5C00]
+    isd = b"ISD-CONFIG-V23" + b"\x00" * 16
+    flash[0xA0:0xA0 + len(uboot)] = uboot
+    flash[0x5CA0:0x5CA0 + len(isd)] = isd
+    app = b"V23-APP-OK" + b"\x5A" * 48
+    area = bytearray(b"\xFF" * (size - 0x6000))
+    area[0x120:0x120 + len(app)] = app
+    area[0x20:0x40] = jl_entry(ur.crc16(app), 0x120, len(app), 0x82, 0, "app.bin")
+    hl = 0x120 + len(app)
+    area[0:32] = jl_entry(ur.crc16(bytes(area[0x20:hl])), 0x02000120, hl, 0x83, 0, "app_area_head")
+    flash[0x6000:] = pocketx_fw.sfc(bytes(area), 0)
+    entries = [
+        jl_entry(ur.crc16(uboot), 0xA0, len(uboot), 0x00, 0, "uboot.boot"),
+        jl_entry(ur.crc16(isd), 0x5CA0, len(isd), 0x02, 0, "isd_config.ini"),
+        jl_entry(0xFFFF, 0x6000, 0xFFFFFFFF, 0x81, 0, "app_dir_head"),
+        jl_entry(0xFFFF, 0xFF000, 0x1000, 0x12, 0xFFFF, "key_mac"),
+    ]
+    for i, entry in enumerate(entries):
+        flash[0x20 + i * 32:0x40 + i * 32] = pocketx_fw.enc(entry)
+    return bytes(flash)
+
+
+def v22_package(image=None):
+    image = v22_image() if image is None else image
+    return pxpkg.ufw(image, b"OTA" * 16, "BlackBox_023")
+
+
+def damaged_v22_pedal(image):
+    """1 MiB flash: the image's head, and 0xA5 from 0x4000 to the end of the image (bootloader tail gone)."""
+    flash = bytearray(noise(9, ur.FLASH_SIZE))
+    flash[:0x4000] = image[:0x4000]
+    flash[0x4000:len(image)] = b"\xA5" * (len(image) - 0x4000)
+    return flash
+
+
+class OtherDisk:
+    """A disk that is not the pedal: it answers INQUIRY and nothing else."""
+
+    def __init__(self, vendor, product, bus="other"):
+        self.vendor, self.product, self.bus = vendor, product, bus
+        self.inquiries = 0
+
+    def execute(self, cdb, out, in_len, timeout=2000):
+        if cdb[0] != 0x12:
+            raise ScsiError("not asked")
+        self.inquiries += 1
+        return (bytes(8) + self.vendor.encode().ljust(8) + self.product.encode().ljust(16) + b"1.00")[:in_len]
+
+
+class FakeKernel:
+    """kernel32 as WinScsi uses it. A failed command is CHECK CONDITION (status 2), a pedal that left the bus is
+    ERROR_DEVICE_NOT_CONNECTED (1167). bus_type is 'usb' unless the device says otherwise; 'other' is not sent INQUIRY."""
+
+    def __init__(self, devices):
+        self.devices, self.handles, self.next = devices, {}, 100
+
+    def open(self, path, write=False):
+        dev = self.devices.get(path)
+        if dev is None or getattr(dev, "present", True) is False:
+            raise OSError(2, f"CreateFile {path}: Windows error 2")
+        if dev == "denied":
+            raise OSError(5, f"CreateFile {path}: Windows error 5")
+        self.next += 1
+        self.handles[self.next] = dev
+        return self.next
+
+    def close(self, handle):
+        del self.handles[handle]
+
+    def bus_type(self, handle):
+        return getattr(self.handles[handle], "bus", "usb")
+
+    def ioctl(self, handle, s):
+        dev = self.handles[handle]
+        assert s.Length == ctypes.sizeof(ur.SPTD) and 0 < s.CdbLength <= 16 and s.TimeOutValue >= 1
+        cdb = bytes(s.Cdb[:s.CdbLength])
+        try:
+            if s.DataIn == ur.SCSI_DATA_OUT:
+                dev.execute(cdb, ctypes.string_at(s.DataBuffer, s.DataTransferLength), 0, s.TimeOutValue * 1000)
+            elif s.DataIn == ur.SCSI_DATA_IN:
+                data = dev.execute(cdb, None, s.DataTransferLength, s.TimeOutValue * 1000)
+                ctypes.memmove(s.DataBuffer, data, len(data))
+                s.DataTransferLength = len(data)
+            else:
+                dev.execute(cdb, None, 0, s.TimeOutValue * 1000)
+        except DeviceGone:
+            return 1167
+        except ScsiError:
+            s.ScsiStatus = 2
+        return 0
 
 
 class Rescue(unittest.TestCase):
@@ -269,6 +376,204 @@ class Rescue(unittest.TestCase):
         self.assertTrue(any("libusb" in l for l in lines), r.stdout)
         self.assertTrue(any(l.startswith("note official package not found") for l in lines), r.stdout)
         self.assertEqual(r.returncode, 1 if any(l.startswith("FAIL") for l in lines) else 0)
+
+    def test_pwd_is_not_imported_for_a_normal_run(self):
+        src = Path(ur.__file__).read_text().split("def user_home")[0]
+        self.assertNotIn("import pwd", src)
+        self.assertNotIn("import pwd", Path(pocketx_fw.__file__).read_text())
+
+    def test_v22_package_is_accepted_and_names_its_layout(self):
+        image = v22_image()
+        info = pocketx_fw.describe_flash(image)
+        self.assertEqual((info["v22"], info["base"], info["uboot_end"], info["broken"]), (True, 0x6000, 0x5CA0, False))
+        self.assertFalse([k for k, v in pocketx_fw.flash_checks(
+            pocketx_fw.flash_decrypt(image), pocketx_fw.flash_parse(pocketx_fw.flash_decrypt(image))).items() if not v])
+        pkg = Path(self.tmp.name) / "BlackBox_023.fwsc"
+        pkg.write_bytes(v22_package(image))
+        loaded = ur.load_image(package=pkg)
+        self.assertEqual(loaded, image)
+        self.assertEqual(ur.Window.for_image(0x9F000), ur.Window(0x4000, 0x9F000))
+        self.assertLess(0x5CA0, 0x9F000)
+        self.assertLess(0x9F000, 0xA3000)
+        out = Path(self.tmp.name) / "flash.bin"
+        err = io.StringIO()
+        with contextlib.redirect_stdout(err):
+            self.assertEqual(ur.main(["--package", str(pkg), "--extract", str(out)]), 0)
+        self.assertEqual(out.read_bytes(), image)
+        self.assertIn("V22+", err.getvalue())
+        self.assertIn("bootloader", err.getvalue())
+
+    def test_v22_write_restores_the_bootloader_tail_and_nothing_outside_the_image(self):
+        image = v22_image()
+        flash = damaged_v22_pedal(image)
+        before = bytes(flash)
+        self.assertNotIn(b"UBOOT-TAIL", bytes(flash[0x4000:0x5CA0]))
+        sim, open_device = self.pedal(flash)
+        n, saved = self.run_rescue(open_device, sim, write=True, image=image)
+        self.assertGreater(n, 0)
+        self.assertEqual(bytes(sim.flash[:len(image)]), image)
+        self.assertIn(b"UBOOT-TAIL", bytes(sim.flash[0x4000:0x5CA0]), "the overwritten bootloader tail is back")
+        self.assertEqual(bytes(sim.flash[len(image):]), before[len(image):], "past the image, including VM, is untouched")
+        self.assertEqual(bytes(sim.flash[:0x4000]), before[:0x4000], "the head is never written")
+        self.assertTrue(all(0x4000 <= a < len(image) for a in sim.erases()))
+        self.assertFalse(any(op in FORBIDDEN for op, _ in sim.seen))
+        self.assertEqual(saved[0].read_bytes(), before)
+        self.assertTrue(any("outside this image" in line for line in self.logs))
+
+    def test_v22_read_only_does_not_repair_the_tail(self):
+        image = v22_image()
+        flash = damaged_v22_pedal(image)
+        before = bytes(flash)
+        sim, open_device = self.pedal(flash)
+        self.run_rescue(open_device, sim, write=False, image=image)
+        self.assertEqual(bytes(sim.flash), before)
+        self.assertFalse(sim.writes() or sim.erases())
+
+    def test_a_damaged_v22_image_is_refused_before_any_command(self):
+        image = bytearray(v22_image())
+        image[0x6120] ^= 0xFF                                  # inside the SFC app payload
+        raw = Path(self.tmp.name) / "bad.bin"
+        raw.write_bytes(image)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ur.main(["--image", str(raw)]), 2)
+        self.assertIn("REFUSED", err.getvalue())
+        self.assertIn("app-area", err.getvalue())
+        pkg = Path(self.tmp.name) / "bad.fwsc"
+        pkg.write_bytes(v22_package(bytes(image)))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ur.main(["--package", str(pkg)]), 1)
+        self.assertIn("CRC check failed", err.getvalue())
+
+    def test_classic_package_still_parses_as_classic(self):
+        sdk = Path(ur.__file__).resolve().parents[1] / "firmware" / "sdk" / "packager"
+        files = pxpkg.sdk_files(None, sdk)
+        app = b"\x00" * 64 + b"OP-PRODUCT:BlackBox_900" + b"\x00" * 10 + b"\x22" * 2000
+        image = pxpkg.flash_image(app, files)
+        pkg = Path(self.tmp.name) / "BlackBox_900.fwsc"
+        pkg.write_bytes(pxpkg.ufw(image, b"OTA" * 16, "BlackBox_900"))
+        loaded = ur.load_image(package=pkg)
+        info = pocketx_fw.describe_flash(loaded)
+        self.assertEqual(loaded, image)
+        self.assertFalse(info["v22"])
+        self.assertEqual(info["base"], 0x4000)
+        self.assertLessEqual(info["uboot_end"], 0x4000)
+
+    def test_diagnose_on_this_host_writes_nothing_and_can_log(self):
+        log = Path(self.tmp.name) / "diag.log"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ur.main(["--diagnose", "--log", str(log)]), 0)
+        self.assertIn("not Windows", out.getvalue())
+        self.assertIn("RESCUE-WINDOWS.md", log.read_text())
+
+    # ---- Windows: the same rescue through SCSI pass-through, on a fake kernel32
+    def windows(self, sim, others=None):
+        """open_device for ur.rescue through WinDisks. The pedal is PhysicalDrive3; an ATA disk is not sent INQUIRY."""
+        ata = OtherDisk("ATA", "Samsung SSD", bus="other")
+        usb = OtherDisk("USB", "Flash Disk", bus="usb")
+        kernel = FakeKernel({r"\\.\PhysicalDrive0": ata, r"\\.\C:": ata,
+                             r"\\.\PhysicalDrive1": "denied", r"\\.\PhysicalDrive2": usb,
+                             r"\\.\PhysicalDrive3": sim, **(others or {})})
+        self.kernel, self.opened, self.ata, self.usb_disk = kernel, 0, ata, usb
+
+        def open_device():
+            self.opened += 1
+            if self.opened > 1:
+                sim.reenumerate()
+            return ur.WinDisks(kernel).open_pedal()
+        return open_device
+
+    def test_windows_sptd_is_the_ntddscsi_layout(self):
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            self.skipTest("64-bit layout")
+        offsets = {f[0]: getattr(ur.SPTD, f[0]).offset for f in ur.SPTD._fields_}
+        self.assertEqual(ctypes.sizeof(ur.SPTD), 56)
+        self.assertEqual((offsets["DataIn"], offsets["DataTransferLength"], offsets["TimeOutValue"], offsets["DataBuffer"],
+                          offsets["SenseInfoOffset"], offsets["Cdb"]), (8, 12, 16, 24, 32, 36))
+        self.assertEqual(ur.StorageDescriptor.BusType.offset, 28)
+
+    def test_windows_finds_only_the_pedal_and_skips_internal_disks(self):
+        sim, _ = self.pedal()
+        msc = self.windows(sim)()
+        self.assertEqual(msc.path, r"\\.\PhysicalDrive3")
+        self.assertEqual(sim.seen, [], "the probe asked INQUIRY only; INQUIRY is not a loader command")
+        self.assertEqual(self.ata.inquiries, 0, "an internal disk is not sent INQUIRY")
+        self.assertEqual(self.usb_disk.inquiries, 1, "a USB disk that is not the pedal is asked, then closed")
+        self.assertEqual(list(self.kernel.handles.values()), [sim], "only the pedal's write handle stays open")
+        self.assertIsNone(ur.WinDisks(FakeKernel({r"\\.\C:": OtherDisk("ATA", "Samsung SSD")})).open_pedal())
+
+    def test_windows_needs_an_administrator(self):
+        if ur.is_admin():
+            self.skipTest("running as a Windows administrator")
+        with self.assertRaisesRegex(RescueError, "administrator"):
+            ur.WinDisks()
+
+    def test_windows_read_only_and_write(self):
+        flash = crashed_flash()
+        before = bytes(flash)
+        sim, _ = self.pedal(flash)
+        n, saved = self.run_rescue(self.windows(sim), sim, write=False)
+        self.assertEqual((n, bytes(sim.flash)), (differing(before), before))
+        self.assertFalse(sim.writes() or sim.erases())
+        self.assertEqual(saved[0].read_bytes(), before)
+        self.backups = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        sim.reenumerate()
+        self.run_rescue(self.windows(sim), sim, write=True)
+        self.assertEqual(bytes(sim.flash[:HI]), IMAGE)
+        self.assertEqual(bytes(sim.flash[HI:]), before[HI:])
+        self.assertTrue(all(0x4000 <= a < HI for a in sim.erases() + sim.writes()))
+        self.assertFalse(any(op in FORBIDDEN for op, _ in sim.seen))
+        self.assertEqual(sim.seen[-1][0], ur.RUN_APP)
+
+    def test_windows_resumes_after_the_pedal_drops_off(self):
+        original = bytes(crashed_flash())
+        for drop in (60, 700, 2600):
+            with self.subTest(drop_after_commands=drop):
+                self.backups = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                sim, _ = self.pedal()
+                sim.drop_at = drop
+                n, saved = self.run_rescue(self.windows(sim), sim, write=True)
+                self.assertGreater(self.opened, 1)
+                self.assertEqual(bytes(sim.flash[:HI]), IMAGE)
+                self.assertEqual(saved[0].read_bytes(), original)
+
+    def test_windows_refusals_write_nothing(self):
+        for kw, why in (({"key": 0x1234}, "chip key 0x1234"), ({"flash_id": 0xEB6015}, "1 MiB")):
+            with self.subTest(**kw):
+                sim, _ = self.pedal(**kw)
+                self.assertIn(why, self.refused(sim, self.windows(sim)))
+        flash = crashed_flash()
+        flash[0x100] ^= 0xFF
+        sim, _ = self.pedal(flash)
+        self.assertIn("head", self.refused(sim, self.windows(sim)))
+
+    def test_windows_v22_restores_the_bootloader_tail(self):
+        image = v22_image()
+        flash = damaged_v22_pedal(image)
+        before = bytes(flash)
+        sim, _ = self.pedal(flash)
+        self.run_rescue(self.windows(sim), sim, write=True, image=image)
+        self.assertEqual(bytes(sim.flash[:len(image)]), image)
+        self.assertIn(b"UBOOT-TAIL", bytes(sim.flash[0x4000:0x5CA0]))
+        self.assertEqual(bytes(sim.flash[len(image):]), before[len(image):])
+        self.assertFalse(any(a < 0x4000 or a >= len(image) for a in sim.erases()))
+
+    def test_windows_diagnose_names_the_pedal_or_says_it_is_absent(self):
+        sim, _ = self.pedal()
+        self.windows(sim)()                                            # one probe, so the kernel and the ATA disk exist
+        lines = []
+        self.assertEqual(ur.diagnose(self.kernel, lines.append), 0)
+        text = "\n".join(lines)
+        self.assertIn(r"\\.\PhysicalDrive3", text)
+        self.assertIn("WL82", text)
+        self.assertIn("not a USB disk", text)
+        self.assertEqual(self.ata.inquiries, 0)
+        lines = []
+        empty = FakeKernel({r"\\.\PhysicalDrive0": OtherDisk("ATA", "Samsung SSD")})
+        self.assertEqual(ur.diagnose(empty, lines.append), 2)
+        self.assertIn("No WL82 UBOOT", "\n".join(lines))
 
     # ---- the official package
     @unittest.skipUnless(PACKAGE.exists(), "official BlackBox package not found")

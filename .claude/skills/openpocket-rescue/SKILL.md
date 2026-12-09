@@ -1,13 +1,16 @@
 ---
 name: openpocket-rescue
-description: Rescue a Donner Pocket X / M-VAVE BlackBox that restarts in a loop or no longer boots, from a Mac with no extra hardware (make rescue, tools/uboot_rescue.py, over the chip's USB UBOOT boot state). Use when the installer's rescue mode cannot finish, the pedal loops after a bad image, or a flash left the app area broken. Covers when to use it, the safety rules, who runs the sudo write, and how to read the result.
+description: Rescue a Donner Pocket X / M-VAVE BlackBox that restarts in a loop or no longer boots (make rescue, tools/uboot_rescue.py, RESCUE.bat on Windows, over the chip's USB UBOOT boot state). Use when the installer's rescue mode cannot finish, the pedal loops after a bad image, a flash left the app area broken, or a BlackBox V22/V23 shows a black screen and Windows sees no USB device. Covers the safety rules, who runs the write, and the USB_KEY handoff.
 ---
 
 # Rescue a looping or bricked pedal
 
-The pedal's mask ROM always enters the USB boot state ("UBOOT": USB `4C4A:8057`, shown as `WL80UBOOT1.00`) when the app is bad,
-and it cannot be damaged. `tools/uboot_rescue.py` waits for that state, loads JieLi's RAM loader and rewrites the app area from
-the official package. Full walkthrough and the record of the first real run: `docs/RESCUE.md`.
+The pedal's mask ROM enters the USB boot state ("UBOOT": USB `4C4A:8057`, shown as `WL82 UBOOT1.00`) when it will not boot
+from flash, and that ROM cannot be damaged. `tools/uboot_rescue.py` waits for that state, loads JieLi's RAM loader and rewrites
+from `0x4000` to the end of the official image. On BlackBox V22/V23 the bootloader runs to `0x5CA0` and the app starts at
+`0x6000`; an OpenPocket build that wrote from `0x4000` overwrote that tail, and the ROM can then jump into the tail and never
+enumerate. That case needs the USB_KEY handoff in `docs/RESCUE-WINDOWS.md` before this tool can see the pedal. macOS walkthrough
+and the first real run: `docs/RESCUE.md`. Windows: `docs/RESCUE-WINDOWS.md` and `RESCUE.bat`.
 
 ## When to use it
 
@@ -22,13 +25,22 @@ the official package. Full walkthrough and the record of the first real run: `do
    to `~/OpenPocket-rescue`. Read its output before anything else.
 2. **The captain runs the write.** `make rescue-write` and every `sudo` command need the captain's password and instruction. An
    agent runs neither: prepare the exact command and give it with the `!` prefix.
-3. The write range is only whole 4 KiB sectors in `[0x4000, end of the package)`, `[0x4000, 0xA3000)` for BlackBox. Never write
-   the head `[0, 0x4000)` or anything above the package. The tool refuses; do not work around it.
+3. The write range is only whole 4 KiB sectors in `[0x4000, end of the image)`, and the end is never above `0xFF000`.
+   For the classic BlackBox package that is `[0x4000, 0xA3000)`. For official V23 it is `[0x4000, 0x9F000)`, which includes
+   the bootloader tail `[0x4000, 0x5CA0)`. Never write the head `[0, 0x4000)` or anything above the image. The tool refuses;
+   do not work around it.
 4. Never chip erase (`FB02`) and never burn a key (`FC12`). The tool cannot send them; do not add them.
 5. Stop on any `REFUSED` (wrong device, chip key not `0x980F`, flash not 1 MiB, head differs from the package). Nothing was written;
    report the message.
 6. Keep the first backup. Never commit or publish a backup or a package: they hold the official firmware.
 7. After a restore, do not reinstall the Bluetooth test image until the cause of the loop is known.
+
+## Windows
+
+`RESCUE.bat` (administrator Command Prompt) is the same tool through SCSI pass-through. No libusb, no Zadig, no `sudo`.
+`--package` accepts an official BlackBox V22/V23 `.fwsc` and the write puts the bootloader tail back. The read-only run
+still comes first. A pedal Windows does not enumerate at all is not this command yet: `docs/RESCUE-WINDOWS.md` (USB_KEY on
+a XIAO RP2040, then this command once `4C4A:8057` appears). The agent still does not run `--write`.
 
 ## How
 

@@ -2,9 +2,10 @@
 """pocketx_fw.py - unpack / verify / repack JieLi AC791N .fwsc packages
 (Donner Pocket X, M-VAVE / Sinco ANN BlackBox; same format as the M-VAVE FM-1).
 
-  pocketx_fw.py info   PKG.fwsc
-  pocketx_fw.py unpack PKG.fwsc OUTDIR
-  pocketx_fw.py pack   OUTDIR NEW.fwsc [--tag PocketX_016]
+  pocketx_fw.py info    PKG.fwsc
+  pocketx_fw.py unpack  PKG.fwsc OUTDIR
+  pocketx_fw.py pack    OUTDIR NEW.fwsc [--tag PocketX_016]
+  pocketx_fw.py extract PKG.fwsc flash.bin
 
 `unpack` writes every package entry, the decrypted flash image (flash_dec.bin),
 the decrypted app (app.bin), cfg_tool.bin and a manifest. Edit app.bin in place
@@ -24,7 +25,9 @@ Format (all CRCs are CRC16 poly 0x1021 init 0, JieLi "ENC" = 16-bit LFSR XOR):
             blimit.bin, tail.bin
   flash   = [0,0x4000) head: flash header + JLFS (ENC 0xFFFF per 32 B), SPL
             uboot.boot, isd_config blob (chip key 0x980F)
-            [0x4000,..) app area, SFC: ENC per 32-B block, key 0x980F ^ (rel>>2)
+            Classic (through BlackBox V21, Pocket X): app area at 0x4000.
+            BlackBox V22/V23: uboot.boot runs to 0x5CA0, isd_config at 0x5CA0,
+            app area at 0x6000. SFC starts at the app area, key 0x980F ^ (rel>>2).
             app_area_head (dcrc = crc(area[0x20:len])), app.bin, cfg_tool.bin,
             VM / PRCT / BTIF / USR region descriptors
 """
@@ -109,41 +112,122 @@ def ufw_checks(L, u):
 
 
 # ---------------------------------------------------------------- flash layer
+# Two layouts share this format. Through BlackBox V21 / Pocket X the app area
+# (app_area_head) is at 0x4000 and SFC starts there. BlackBox V22 and V23 keep a
+# longer uboot.boot, [0xA0, 0x5CA0), isd_config at 0x5CA0 and app_area_head at
+# 0x6000; SFC starts at 0x6000 with relative offset 0. The bytes [0x4000, 0x6000)
+# are the tail of that bootloader, in the clear, not an app area.
+CLASSIC_APP = 0x4000
+V22_APP = 0x6000
+
+
 def jlfs_entry(dec, o):
     e = dec[o:o + 32]
     hc, dc, addr, ln, attr, rs, idx = struct.unpack_from("<HHIIBBH", e)
     name = e[16:32].split(b"\0")[0].split(b"\xff")[0]
     return dict(o=o, hcrc=hc, dcrc=dc, addr=addr, len=ln, attr=attr, name=name.decode("latin1"),
-                hdr_ok=crc16(e[2:32]) == hc)
+                hdr_ok=crc16(e[2:32]) == hc, idx=idx)
 
 
-def flash_decrypt(flash):
-    return flash[:0x4000] + sfc(flash[0x4000:], 0)
+def head_directory(flash):
+    """JLFS entries in the flash head. Each is 32 bytes at 0x20, 0x40, ... ciphered with ENC 0xFFFF.
+    Stops at the first entry whose header CRC fails, or at the last entry (non-zero index)."""
+    ents = []
+    for o in range(0x20, 0x400, 32):
+        if o + 32 > len(flash):
+            break
+        e = jlfs_entry(enc(flash[o:o + 32]), 0)
+        e["o"] = o
+        if not e["hdr_ok"] or not e["name"] or not e["name"].isprintable():
+            break
+        ents.append(e)
+        if e["idx"]:
+            break
+    return ents
 
 
-def flash_parse(dec):
-    head = jlfs_entry(dec, 0x4000)
+def _app_head_block(flash, base):
+    """True when the 32 bytes at base, SFC-decrypted as the first block of an app area, are app_area_head."""
+    if base < 0 or base % 32 or base + 32 > len(flash):
+        return False
+    e = jlfs_entry(sfc_block(flash[base:base + 32], 0), 0)
+    return e["hdr_ok"] and e["name"] == "app_area_head"
+
+
+def app_base(flash):
+    """Where the app area starts in a raw flash image. 0x6000 for a V22+ head, else 0x4000."""
+    for e in head_directory(flash):
+        if e["name"] == "app_dir_head" and _app_head_block(flash, e["addr"]):
+            return e["addr"]
+    if _app_head_block(flash, CLASSIC_APP):
+        return CLASSIC_APP
+    return CLASSIC_APP
+
+
+def decrypted_app_base(dec):
+    """app_area_head offset in an image flash_decrypt already produced."""
+    for base in (CLASSIC_APP, V22_APP):
+        if base + 32 <= len(dec):
+            e = jlfs_entry(dec, base)
+            if e["hdr_ok"] and e["name"] == "app_area_head":
+                return base
+    return CLASSIC_APP
+
+
+def describe_flash(flash):
+    """Layout facts the rescue uses. v22 means the bootloader crosses 0x4000 and the app is not at 0x4000.
+    broken means the head claims a non-classic app area that does not decrypt as app_area_head."""
+    ents = head_directory(flash)
+    uboot = next((e for e in ents if e["name"] == "uboot.boot"), None)
+    app = next((e for e in ents if e["name"] == "app_dir_head"), None)
+    uboot_end = uboot["addr"] + uboot["len"] if uboot else None
+    confirmed = bool(app and _app_head_block(flash, app["addr"]))
+    broken = bool(app and app["addr"] not in (0, CLASSIC_APP) and not confirmed)
+    base = app["addr"] if confirmed else (app["addr"] if broken else app_base(flash))
+    # Any app area that is not at 0x4000 is the V22+ case: the rescue must check it before it
+    # overwrites the bootloader tail that lives in [0x4000, base).
+    v22 = broken or base != CLASSIC_APP
+    return {"base": base, "uboot_end": uboot_end, "v22": v22, "broken": broken}
+
+
+def flash_decrypt(flash, base=None):
+    if base is None:
+        base = app_base(flash)
+    return flash[:base] + sfc(flash[base:], 0)
+
+
+def flash_parse(dec, base=None):
+    if base is None:
+        base = decrypted_app_base(dec)
+    head = jlfs_entry(dec, base)
     ents = [head]
-    o = 0x4020
-    while o < 0x4120:
+    o = base + 32
+    while o + 32 <= len(dec) and o < base + 0x120:
         e = jlfs_entry(dec, o)
-        if not e["name"] or not e["name"].isprintable():
+        if not e["hdr_ok"] or not e["name"] or not e["name"].isprintable():
             break
         ents.append(e)
         o += 32
     return ents
 
 
-def flash_checks(dec, ents):
+def flash_checks(dec, ents, base=None):
+    if base is None:
+        base = decrypted_app_base(dec)
     res = {}
     head = ents[0]
     res["app_area_head entry crc"] = head["hdr_ok"]
-    res["app_area_head data crc"] = crc16(dec[0x4020:0x4000 + head["len"]]) == head["dcrc"]
+    end = base + head["len"] if head["len"] < 0x1000000 else len(dec) + 1
+    res["app_area_head data crc"] = end <= len(dec) and crc16(dec[base + 0x20:end]) == head["dcrc"]
     for e in ents[1:]:
         res[f"{e['name']} entry crc"] = e["hdr_ok"]
-        if e["dcrc"] != 0xFFFF:
-            d = dec[0x4000 + e["addr"]:0x4000 + e["addr"] + e["len"]]
-            res[f"{e['name']} data crc"] = crc16(d) == e["dcrc"]
+        if e["dcrc"] != 0xFFFF and e["len"] < 0x1000000:
+            start = base + e["addr"]
+            stop = start + e["len"]
+            # Region descriptors (VM, and anything past this file) are not in flash.bin. Only a range
+            # that sits entirely inside the image is a CRC this package can fail.
+            if 0 <= start and stop <= len(dec):
+                res[f"{e['name']} data crc"] = crc16(dec[start:stop]) == e["dcrc"]
     return res
 
 
@@ -155,15 +239,32 @@ def load(path):
     return raw, L, tag, u
 
 
+def package_flash(path):
+    """(flash.bin bytes, identity tag, {check: ok}) of a .fwsc. The checks include a V22+ app area."""
+    raw, L, tag, u = load(path)
+    return flash_from_ufw(L, u), tag, package_checks(L, u)
+
+
+def flash_from_ufw(L, u):
+    entry = next((e for e in u["ents"] if e["name"] == "flash.bin"), None)
+    if entry is None:
+        return b""
+    return L[entry["off"]:entry["off"] + entry["len"]]
+
+
 def package_checks(L, u):
-    """Every CRC of a package (UFW header and list, flash.bin and its JLFS entries, ota.bin, tail.bin) as {name: ok}."""
+    """Every CRC of a package (UFW header and list, flash.bin and its JLFS entries, ota.bin, tail.bin) as {name: ok}.
+
+    V22+ flash.bin is checked at its real app base (0x6000), not at 0x4000. A region that lives past the end of
+    flash.bin (V23's VM starts at 0x9F000, where the file ends) is not a failed check."""
     ok = ufw_checks(L, u)
     for e in u["ents"]:
         d = L[e["off"]:e["off"] + e["len"]]
         if e["name"] == "flash.bin":
-            ok["flash.bin crc"] = crc16(d) == e["crc"]
-            dec = flash_decrypt(d)
-            ok.update(flash_checks(dec, flash_parse(dec)))
+            ok["flash.bin crc"] = crc16(d) == e["crc"] and len(d) > 0
+            base = app_base(d)
+            dec = flash_decrypt(d, base)
+            ok.update(flash_checks(dec, flash_parse(dec, base), base))
         if e["name"] in ("ota.bin", "tail.bin"):
             ok[f"{e['name']} crc"] = crc16(d) == e["crc"]
     return ok
@@ -177,12 +278,18 @@ def cmd_info(a):
         d = L[e["off"]:e["off"] + e["len"]]
         print(f"  {e['name']:15s} type {e['type']:#06x} off {e['off']:#08x} len {e['len']:#08x} crc {e['crc']:04x}")
         if e["name"] == "flash.bin":
-            dec = flash_decrypt(d)
-            fe = flash_parse(dec)
+            base = app_base(d)
+            dec = flash_decrypt(d, base)
+            layout = describe_flash(d)
+            if layout["v22"]:
+                print(f"      layout V22+: uboot through {layout['uboot_end']:#x}, app area at {base:#x}")
+            else:
+                print(f"      layout classic: app area at {base:#x}")
+            fe = flash_parse(dec, base)
             for f in fe:
                 print(f"      {f['name']:15s} addr {f['addr']:#010x} len {f['len']:#08x} attr {f['attr']:#04x}")
-            app = fe[1]
-            a_ = dec[0x4000 + app["addr"]:0x4000 + app["addr"] + app["len"]]
+            app = next(f for f in fe if f["name"] == "app.bin")
+            a_ = dec[base + app["addr"]:base + app["addr"] + app["len"]]
             import re
             ver = [m.group().decode() for m in re.finditer(rb"[A-Za-z]+X?_\d{3}\b", a_)][:3]
             print(f"      app version strings: {ver}")
@@ -208,13 +315,17 @@ def cmd_unpack(a):
         if e["name"] in ("isd_config.ini", "script.ver", "blimit.bin"):
             (out / (e["name"] + ".dec")).write_bytes(sfc(d, e["off"]))
         if e["name"] == "flash.bin":
-            dec = flash_decrypt(d)
+            base = app_base(d)
+            dec = flash_decrypt(d, base)
             (out / "flash_dec.bin").write_bytes(dec)
-            fe = flash_parse(dec)
+            fe = flash_parse(dec, base)
             man["jlfs"] = fe
+            man["app_base"] = base
             for f in fe[1:]:
                 if f["dcrc"] != 0xFFFF:
-                    (out / f["name"]).write_bytes(dec[0x4000 + f["addr"]:0x4000 + f["addr"] + f["len"]])
+                    start, stop = base + f["addr"], base + f["addr"] + f["len"]
+                    if 0 <= start and stop <= len(dec):
+                        (out / f["name"]).write_bytes(dec[start:stop])
     (out / "logical.bin").write_bytes(L)
     (out / "manifest.json").write_text(json.dumps(man, indent=1))
     print(f"unpacked {a.pkg} ({tag}) to {out}/  -> edit {out}/app.bin, then: pack {out} NEW.fwsc")
@@ -227,6 +338,8 @@ def cmd_pack(a):
     u = ufw_parse(L)
     fe_ent = next(e for e in u["ents"] if e["name"] == "flash.bin")
     flash = bytearray(L[fe_ent["off"]:fe_ent["off"] + fe_ent["len"]])
+    if app_base(bytes(flash)) != CLASSIC_APP:
+        raise SystemExit("pack only rebuilds a classic app area at 0x4000 (a V22+ package is restored as-is, not repacked)")
     dec_orig = flash_decrypt(bytes(flash))
     dec = bytearray(dec_orig)
     changed = []
@@ -274,6 +387,22 @@ def cmd_pack(a):
     print(f"wrote {a.out}: {len(out)} B, identity {tag!r}" + ("  (identical to the original)" if same else ""))
 
 
+def cmd_extract(a):
+    """Write the raw flash.bin from a package. V22 and V23 pass the same checks as `info`."""
+    data, tag, checks = package_flash(a.pkg)
+    bad = [k for k, v in checks.items() if not v]
+    if bad:
+        print(f"{a.pkg}: CRC check failed ({', '.join(bad)})")
+        return 1
+    Path(a.out).write_bytes(data)
+    layout = describe_flash(data)
+    where = (f"V22+: uboot through {layout['uboot_end']:#x}, app at {layout['base']:#x}" if layout["v22"]
+             else f"classic app at {layout['base']:#x}")
+    print(f"wrote {a.out}: {len(data):#x} bytes, identity {tag!r}, {where}")
+    print(f"sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -281,6 +410,8 @@ def main():
     p = sp.add_parser("unpack"); p.add_argument("pkg"); p.add_argument("outdir"); p.set_defaults(f=cmd_unpack)
     p = sp.add_parser("pack"); p.add_argument("outdir"); p.add_argument("out"); p.add_argument("--tag")
     p.set_defaults(f=cmd_pack)
+    p = sp.add_parser("extract", help="write the raw flash.bin (V22 and V23 included)")
+    p.add_argument("pkg"); p.add_argument("out"); p.set_defaults(f=cmd_extract)
     a = ap.parse_args()
     sys.exit(a.f(a) or 0)
 
