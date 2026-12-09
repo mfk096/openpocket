@@ -358,8 +358,8 @@ def rescue(open_device, loader, image, write, backup_dir, attempts, log, clock=t
 def load_image(package=None, image=None):
     """flash.bin of the official package (every CRC verified first, V22 and V23 included) or a raw flash image.
 
-    A raw image whose own head is the V22+ layout must also pass the app-area CRCs. That is the bootloader tail
-    [0x4000, 0x5CA0): a bad image there would be written over the only copy of that tail."""
+    A raw image whose own head is the V22+ layout must pass the app-area CRCs and the bootloader's own CRC.
+    The tail [0x4000, 0x5CA0) is inside uboot.boot; a bad byte there would be written over the only copy of it."""
     if image:
         try:
             data = Path(image).read_bytes()
@@ -391,8 +391,9 @@ def check_image(data):
         base = info["base"]
         dec = pocketx_fw.flash_decrypt(data, base)
         bad = [k for k, v in pocketx_fw.flash_checks(dec, pocketx_fw.flash_parse(dec, base), base).items() if not v]
+        bad += [k for k, v in pocketx_fw.head_file_checks(data).items() if not v]
         if bad:
-            raise GuardError("this V22+ image failed its own app-area checks (" + ", ".join(bad)
+            raise GuardError("this V22+ image failed its own checks (" + ", ".join(bad)
                              + "); refusing so the bootloader tail is not overwritten")
         if base <= WRITE_FROM:
             raise GuardError(f"V22+ app area at {base:#x} is not past {WRITE_FROM:#x}; refusing")

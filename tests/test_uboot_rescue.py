@@ -47,13 +47,28 @@ def jl_entry(dcrc, addr, ln, attr, idx, name):
     return struct.pack("<H", ur.crc16(body)) + body
 
 
+def bank_file(payload):
+    """Ciphered single-bank uboot.boot, and the JLFS data CRC of the deciphered file."""
+    hdr = bytearray(16)
+    struct.pack_into("<HHIIH", hdr, 0, 1, len(payload), 0x01C02000, 16, ur.crc16(payload))
+    struct.pack_into("<H", hdr, 14, ur.crc16(bytes(hdr[:14])))
+    return pocketx_fw.enc(bytes(hdr)) + pocketx_fw.enc(payload), ur.crc16(bytes(hdr) + payload)
+
+
+def tail_marker(image):
+    """The plaintext marker planted in the bootloader tail, which is stored ciphered."""
+    return b"UBOOT-TAIL" in pocketx_fw.enc(image[0xB0:0x5CA0])
+
+
 def v22_image(size=0x7000):
     """A BlackBox V23-shaped flash.bin: uboot.boot through 0x5CA0, app area at 0x6000, SFC from there.
 
     Small on purpose (default 0x7000) so a rescue test rewrites a handful of sectors, not a whole megabyte.
-    The bootloader tail [0x4000, 0x5CA0) is the repeating marker UBOOT-TAIL."""
+    The boot file is a real single-bank container; its payload carries UBOOT-TAIL at flash offset 0x4000."""
     flash = bytearray(b"\xFF" * size)
-    uboot = (b"UBOOT-TAIL" * (0x5C00 // 9 + 1))[:0x5C00]
+    payload = bytearray(b"\x11" * 0x5BF0)
+    payload[0x4000 - 0xB0:0x4000 - 0xB0 + 10] = b"UBOOT-TAIL"
+    uboot, dcrc = bank_file(bytes(payload))
     isd = b"ISD-CONFIG-V23" + b"\x00" * 16
     flash[0xA0:0xA0 + len(uboot)] = uboot
     flash[0x5CA0:0x5CA0 + len(isd)] = isd
@@ -65,7 +80,7 @@ def v22_image(size=0x7000):
     area[0:32] = jl_entry(ur.crc16(bytes(area[0x20:hl])), 0x02000120, hl, 0x83, 0, "app_area_head")
     flash[0x6000:] = pocketx_fw.sfc(bytes(area), 0)
     entries = [
-        jl_entry(ur.crc16(uboot), 0xA0, len(uboot), 0x00, 0, "uboot.boot"),
+        jl_entry(dcrc, 0xA0, len(uboot), 0x00, 0, "uboot.boot"),
         jl_entry(ur.crc16(isd), 0x5CA0, len(isd), 0x02, 0, "isd_config.ini"),
         jl_entry(0xFFFF, 0x6000, 0xFFFFFFFF, 0x81, 0, "app_dir_head"),
         jl_entry(0xFFFF, 0xFF000, 0x1000, 0x12, 0xFFFF, "key_mac"),
@@ -407,12 +422,12 @@ class Rescue(unittest.TestCase):
         image = v22_image()
         flash = damaged_v22_pedal(image)
         before = bytes(flash)
-        self.assertNotIn(b"UBOOT-TAIL", bytes(flash[0x4000:0x5CA0]))
+        self.assertNotEqual(bytes(flash[0x4000:0x5CA0]), image[0x4000:0x5CA0])
         sim, open_device = self.pedal(flash)
         n, saved = self.run_rescue(open_device, sim, write=True, image=image)
         self.assertGreater(n, 0)
         self.assertEqual(bytes(sim.flash[:len(image)]), image)
-        self.assertIn(b"UBOOT-TAIL", bytes(sim.flash[0x4000:0x5CA0]), "the overwritten bootloader tail is back")
+        self.assertTrue(tail_marker(sim.flash), "the overwritten bootloader tail is back")
         self.assertEqual(bytes(sim.flash[len(image):]), before[len(image):], "past the image, including VM, is untouched")
         self.assertEqual(bytes(sim.flash[:0x4000]), before[:0x4000], "the head is never written")
         self.assertTrue(all(0x4000 <= a < len(image) for a in sim.erases()))
@@ -438,13 +453,30 @@ class Rescue(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(ur.main(["--image", str(raw)]), 2)
         self.assertIn("REFUSED", err.getvalue())
-        self.assertIn("app-area", err.getvalue())
+        self.assertIn("app.bin", err.getvalue())
         pkg = Path(self.tmp.name) / "bad.fwsc"
         pkg.write_bytes(v22_package(bytes(image)))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(ur.main(["--package", str(pkg)]), 1)
         self.assertIn("CRC check failed", err.getvalue())
+
+    def test_a_damaged_bootloader_tail_is_refused(self):
+        image = bytearray(v22_image())
+        image[0x4500] ^= 0xFF                                 # inside uboot.boot, past the head the rescue compares
+        raw = Path(self.tmp.name) / "tail.bin"
+        raw.write_bytes(image)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ur.main(["--image", str(raw)]), 2)
+        self.assertIn("uboot.boot data crc", err.getvalue())
+        image = bytearray(v22_image())
+        image[0x5CB0] ^= 0xFF                                 # isd_config, also inside the write window
+        raw.write_bytes(image)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ur.main(["--image", str(raw)]), 2)
+        self.assertIn("isd_config.ini data crc", err.getvalue())
 
     def test_classic_package_still_parses_as_classic(self):
         sdk = Path(ur.__file__).resolve().parents[1] / "firmware" / "sdk" / "packager"
@@ -556,7 +588,7 @@ class Rescue(unittest.TestCase):
         sim, _ = self.pedal(flash)
         self.run_rescue(self.windows(sim), sim, write=True, image=image)
         self.assertEqual(bytes(sim.flash[:len(image)]), image)
-        self.assertIn(b"UBOOT-TAIL", bytes(sim.flash[0x4000:0x5CA0]))
+        self.assertTrue(tail_marker(sim.flash))
         self.assertEqual(bytes(sim.flash[len(image):]), before[len(image):])
         self.assertFalse(any(a < 0x4000 or a >= len(image) for a in sim.erases()))
 
